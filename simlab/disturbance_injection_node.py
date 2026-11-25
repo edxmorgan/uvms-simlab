@@ -11,7 +11,7 @@ from control_msgs.msg import DynamicJointState
 from geometry_msgs.msg import WrenchStamped
 from rclpy.qos import qos_profile_sensor_data
 from simlab.motion_planning.kinematics.forward.tool_wrench import ToolWrenchMapper
-from simlab.uvms_parameters_sim import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 from simlab.shutdown import spin_until_shutdown
 
 import rclpy
@@ -106,7 +106,7 @@ class DisturbanceInjectionNode(Node):
                 raise ValueError('Task disturbance world/body transform unavailable: '+str(error)) from error
         if self.task_mapper is None:
             self.task_mapper = ToolWrenchMapper(get_package_share_directory('simlab'),
-                ReachParams.base_T0_new, ReachParams.tipOffset)
+                ARM_DEFAULTS.base_T0_new, ARM_DEFAULTS.tipOffset)
         return joints, rotation, msg.header.stamp
 
     def publish_task_wrench(self, values, stamp=None):
@@ -172,8 +172,8 @@ class DisturbanceInjectionNode(Node):
                 waveform_implementations=[waveform_identity(name) for name in dict.fromkeys(options.waveform)],
                 space=options.space, wrench_frame=options.wrench_frame,
                 application_frame=self.prefix+'joint_4' if options.space == 'task' else None,
-                mounting=ReachParams.base_T0_new if options.space == 'task' else None,
-                tip=ReachParams.tipOffset if options.space == 'task' else None,
+                mounting=ARM_DEFAULTS.base_T0_new.tolist() if options.space == 'task' else None,
+                tip=ARM_DEFAULTS.tipOffset.tolist() if options.space == 'task' else None,
                 robot_prefix=self.prefix, clock='vehicle accumulated dynamics-step time')))
         self.run = SimpleNamespace(handle=handle, options=options, session=session, sequence=0,
             elapsed=0., duration=duration, baseline=None, generations=None,

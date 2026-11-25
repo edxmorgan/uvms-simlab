@@ -75,6 +75,7 @@ function(simlab_python_entrypoint script_name module_name)
 endfunction()
 
 simlab_python_entrypoint(interactive_controller simlab.interactive_control)
+simlab_python_entrypoint(controller_tuning simlab.controller_tuning)
 simlab_python_entrypoint(disturbance_injection_node simlab.disturbance_injection_node)
 simlab_python_entrypoint(disturbance_run simlab.disturbance_run)
 simlab_python_entrypoint(disturbance_plot simlab.disturbance_plot)
@@ -100,6 +101,7 @@ install(
     resource/model_functions
     resource/whole_body
     resource/playback_profile
+    resource/controller_profiles
     resource/dynamics_profiles
     resource/world_profiles
     resource/obstacle_meshes
@@ -110,6 +112,7 @@ install(FILES package.xml DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_controller_tuning test/test_controller_tuning.py)
   ament_add_pytest_test(test_tool_wrench test/test_tool_wrench.py)
   ament_add_pytest_test(test_task_wrench_estimation test/test_task_wrench_estimation.py)
   ament_add_pytest_test(test_task_visualization test/test_task_visualization.py)

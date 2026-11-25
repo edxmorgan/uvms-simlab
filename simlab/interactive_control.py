@@ -22,6 +22,8 @@ from ros2_control_blue_reach_5.srv import EnvironmentScene
 from std_msgs.msg import String
 import gc
 import copy
+import subprocess
+import sys
 
 import rclpy
 from rclpy.node import Node
@@ -33,7 +35,7 @@ from interactive_markers.menu_handler import MenuHandler
 from simlab.utils import interactive_markers as marker_util
 from geometry_msgs.msg import Pose
 import numpy as np
-from simlab.uvms_parameters import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 from simlab.utils.frames import PoseX
 from simlab.robot import Robot, ControlSpace
 
@@ -93,8 +95,8 @@ class InteractiveControlsNode(Node):
 
         # Arm base pose wrt vehicle center
         self.arm_base_wrt_vehicle_center_Pose = PoseX.from_pose(
-                xyz=ReachParams.base_T0_new[0:3],
-                rot=ReachParams.base_T0_new[3:6],
+                xyz=ARM_DEFAULTS.base_T0_new[0:3],
+                rot=ARM_DEFAULTS.base_T0_new[3:6],
                 rot_rep="euler_xyz",
                 frame="NWU").get_pose_as_Pose_msg()
         
@@ -103,7 +105,7 @@ class InteractiveControlsNode(Node):
                                                               self.arm_base_wrt_vehicle_center_Pose,
                                                               self.vehicle_target_frame, self.arm_base_target_frame, 
                                                               self.world_frame,
-                                                              self.world_endeffector_target_frame, ReachParams)
+                                                              self.world_endeffector_target_frame, ARM_DEFAULTS)
         from simlab.environment_scene import attach_backend
         attach_backend(self.uvms_backend)
         # Create marker server, menu handler
@@ -124,9 +126,10 @@ class InteractiveControlsNode(Node):
         csv_playback_root = self.menu_handler.insert("Cmd Replay", callback=self.noop_menu_callback)
         self.dynamics_profile_root = self.menu_handler.insert("Dynamics Profile", callback=self.noop_menu_callback)
         recording_root = self.menu_handler.insert("Data Recording", callback=self.noop_menu_callback)
-        grasper_root = self.menu_handler.insert("Grasper", callback=self.noop_menu_callback)
         self.reset_manager_parent = self.menu_handler.insert("Reset Manager", callback=self.noop_menu_callback)
         robot_control_parent = self.menu_handler.insert("Robot Control", callback=self.noop_menu_callback)
+        grasper_root = self.menu_handler.insert(
+            "Grasper", parent=robot_control_parent, callback=self.noop_menu_callback)
         sensor_noise_root = self.menu_handler.insert("Sensor noise (sim)", parent=robot_control_parent)
         self.sensor_noise_menu_map = {
             self.menu_handler.insert(label, parent=sensor_noise_root, callback=self.set_sensor_noise): enabled
@@ -280,6 +283,8 @@ class InteractiveControlsNode(Node):
             parent=robot_control_parent,
             callback=self.noop_menu_callback,
         )
+        self.menu_handler.insert('Tune controller…', parent=controller_parent,
+                                 callback=self.open_controller_tuning)
         for controller_name in controller_names:
             controller_handle = self.menu_handler.insert(
                 f"{controller_name}",
@@ -858,7 +863,7 @@ class InteractiveControlsNode(Node):
             self.get_logger().debug(message)
             return
 
-        self.get_logger().debug(message)
+        self.get_logger().warn(message, throttle_duration_sec=2.)
         self.server.setPose(self.arm_base_task_marker.name, self.uvms_backend.target_arm_base_endeffector_pose)
         self.server.applyChanges()
 
@@ -897,7 +902,24 @@ class InteractiveControlsNode(Node):
         self.server.setPose(feedback.marker_name, self.uvms_backend.target_world_endeffector_pose)
         self.server.applyChanges()
 
+    def open_controller_tuning(self, feedback):
+        panel = getattr(self, '_controller_tuning_process', None)
+        if panel is not None and panel.poll() is None:
+            self.get_logger().info('Controller tuning is already open; select the robot in that window.')
+            return
+        self._controller_tuning_process = subprocess.Popen([
+            sys.executable, '-m', 'simlab.controller_tuning', '--robot-index',
+            str(self.uvms_backend.robot_selected.k_robot)])
+
     def destroy_node(self):
+        panel = getattr(self, '_controller_tuning_process', None)
+        if panel is not None and panel.poll() is None:
+            panel.terminate()
+            try:
+                panel.wait(timeout=1.)
+            except subprocess.TimeoutExpired:
+                panel.kill()
+                panel.wait(timeout=1.)
         if getattr(self, "uvms_backend", None) is not None:
             self.uvms_backend.close()
             self.uvms_backend = None

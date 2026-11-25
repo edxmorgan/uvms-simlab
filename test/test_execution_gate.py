@@ -790,11 +790,20 @@ def test_native_pause_dispatch_error_is_reported_without_escaping(monkeypatch):
     assert any('controller failed' in message for message in errors)
 
 
+@pytest.mark.parametrize('controller_name', ['PID', 'InvDyn'])
 @pytest.mark.parametrize('field', ['wrench', 'integral'])
 @pytest.mark.parametrize('corruption', ['shape', 'nonfinite'])
-def test_invalid_controller_export_cannot_commit_integral(field, corruption):
+def test_invalid_controller_export_cannot_commit_integral(field, corruption, controller_name):
     import numpy as np
-    from simlab.controllers.base import bounded_integral_control
+    from simlab.controllers.pid import LowLevelPidController
+    from simlab.controllers.invDyn import LowLevelInvDynController
+    cls = LowLevelPidController if controller_name == 'PID' else LowLevelInvDynController
+    controller = cls.__new__(cls)
+    controller.vehicle_model_params = np.zeros(27)
+    controller.kp = controller.ki = controller.kd = np.ones(6)
+    controller.vehicle_i_limit = np.ones(6)
+    controller.uv_u_min, controller.uv_u_max = -np.ones(6), np.ones(6)
+    controller.v_c = np.zeros(6)
     integral = np.ones(6) * .2; before = integral.copy()
     wrench, next_integral = np.zeros(6), np.ones(6)
     if corruption == 'shape':
@@ -806,10 +815,11 @@ def test_invalid_controller_export_cannot_commit_integral(field, corruption):
         wrench[0] = np.nan
     else:
         next_integral[0] = np.inf
-    with pytest.raises(ValueError, match='invalid wrench or integral state'):
-        bounded_integral_control(lambda *_: (wrench, next_integral), integral,
-                                 np.ones(6), np.ones(6), -np.ones(6), np.ones(6), .01)
-    np.testing.assert_array_equal(integral, before)
+    controller.vehicle_pid_i_buffer = integral
+    controller.uv_pid_controller = controller.tracking_uv_controller = lambda *_: (wrench, next_integral)
+    with pytest.raises(ValueError):
+        controller.vehicle_controller(np.zeros(12), np.zeros(6), np.zeros(6), np.zeros(6), .01)
+    np.testing.assert_array_equal(controller.vehicle_pid_i_buffer, before)
 
 
 def execution_robot(components=('vehicle', 'manipulator')):

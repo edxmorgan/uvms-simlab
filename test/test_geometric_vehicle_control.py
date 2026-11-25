@@ -4,7 +4,7 @@ import casadi as ca
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
-from simlab.uvms_parameters import select_robot_params
+from simlab.controller_profiles import select_controller_defaults
 
 ROOT = Path(__file__).parents[1]/'resource/model_functions/vehicle'
 
@@ -16,7 +16,7 @@ def variants(rpy):
 
 
 def controller(name, state, target, vel=None, acc=None, gains=None):
-    _, p = select_robot_params('robot_1_')
+    _, p = select_controller_defaults('robot_1_')
     f = ca.Function.load(str(ROOT/name))
     gains = np.ones(6) if gains is None else gains
     args = [p.model_params, gains, np.zeros(6), np.ones(6), np.zeros(6),
@@ -25,6 +25,7 @@ def controller(name, state, target, vel=None, acc=None, gains=None):
         args += [np.zeros(6) if acc is None else acc, .01, np.zeros(6)]
     else:
         args += [.01]
+    args += [np.ones(6)*3, np.full(6, -np.inf), np.full(6, np.inf)]
     return [np.asarray(x).ravel() for x in f(*args)]
 
 

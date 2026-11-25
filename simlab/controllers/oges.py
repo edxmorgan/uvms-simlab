@@ -4,10 +4,10 @@ from rclpy.node import Node
 from simlab.controllers.base import ControllerTemplate
 from simlab.dynamics_profiles import NominalModel, load_robot_dynamics_profile
 from scipy.spatial.transform import Rotation
-from simlab.uvms_parameters import select_robot_params
+from simlab.controller_profiles import select_controller_defaults
 
 try:
-    from namor import OGES, build_weight_vector
+    from namor import OGES, geometric_vehicle_policy
     from namor import (
         load_alpha_reach_params,
         load_blue_rov_params,
@@ -17,7 +17,7 @@ try:
     NAMOR_IMPORT_ERROR = None
 except ImportError as exc:
     OGES = None
-    build_weight_vector = None
+    geometric_vehicle_policy = None
     load_alpha_reach_params = None
     load_blue_rov_params = None
     load_manipulator_model_function = None
@@ -31,6 +31,23 @@ class OgesModelbasedController(ControllerTemplate):
     configuration_fields = ('attitude_error', 'vehicle_weights', 'arm_weights',
                             'vehicle_w_scale', 'arm_w_scale', 'arm_u_min', 'arm_u_max',
                             'grasper_kp', 'grasper_kd')
+
+    tuning_fields = {
+        name: dict(component=component, minimum=0.0,
+                   shape=([24 if component == 'vehicle' else 16, 1] if name.endswith('weights') else []),
+                   **({'exclusive_minimum': 0.0} if name.endswith(('weights', 'w_scale')) else {}))
+        for component, names in (
+            ('vehicle', ('vehicle_weights', 'vehicle_w_scale')),
+            ('arm', ('arm_weights', 'arm_w_scale', 'grasper_kp', 'grasper_kd')))
+        for name in names
+    }
+
+    for _part, _axes in (
+            ('vehicle', ['Surge', 'Sway', 'Heave', 'Roll', 'Pitch', 'Yaw']),
+            ('arm', ['axis_e', 'axis_d', 'axis_c', 'axis_b'])):
+        tuning_fields[_part + '_weights']['editor'] = {
+            'axes': _axes, 'groups': ['a1', 'a2', 'a12 (cross)', 'ac']}
+    del _part, _axes
 
     def set_model_profile(self, model) -> None:
         # Loaders may return parameter classes. Instantiate before assigning to
@@ -59,42 +76,15 @@ class OgesModelbasedController(ControllerTemplate):
             raise ImportError(
                 "OgesModelbasedController requires the optional 'namor' dependency."
             ) from NAMOR_IMPORT_ERROR
-        self.uv_oges = OGES(n_dof=6, use_jit=True, cyclic_dims=(3, 4, 5))
-        uv_A, uv_b, uv_V = self.uv_oges.define_lyapunov_joint_constraints()
-        self.vehicle_policy = self.uv_oges.controller(
-            uv_A,
-            uv_b,
-            uv_V,
-            filter_control=False,
-            nominal_feedback=True,
-        )
+        self.uv_oges = OGES(n_dof=6, use_jit=False, cyclic_dims=(3, 4, 5))
+        self.vehicle_policy = geometric_vehicle_policy(filter_control=False)
 
         self.arm_oges = OGES(n_dof=self.arm_dof, use_jit=True)
-        arm_A, arm_b, arm_V = self.arm_oges.define_lyapunov_joint_constraints()
-        self.arm_policy = self.arm_oges.controller(
-            arm_A,
-            arm_b,
-            arm_V,
-            filter_control=False,
-        )
-
-        self.vehicle_weights = build_weight_vector(
-            a1=[15, 15, 30, 15, 15, 15],
-            a2=[1, 1, 5, 0.2, 0.2, 0.2],
-            cross_ratio=0.5,
-            decay_rate=0.001,
-        )
-
-        self.arm_weights = build_weight_vector(
-            a1=[100, 100, 100, 100],
-            a2=[4., 3., 2., 100./225.],
-            cross_ratio=0.95,
-            decay_rate=0.001,
-        )
+        self.arm_policy = self.arm_oges.manipulator_policy()
 
         self.blue = load_blue_rov_params()
         self.alpha_params = load_alpha_reach_params()
-        self.arm_params, self.vehicle_params = select_robot_params(self.robot_prefix)
+        self.arm_params, self.vehicle_params = select_controller_defaults(self.robot_prefix)
         # Model layout differs from the adapters, but the physical defaults do
         # not: include the same mounting pose, current and actuator limits.
         import copy
@@ -126,10 +116,6 @@ class OgesModelbasedController(ControllerTemplate):
             list(self.arm_params.u_max) + list(self.arm_params.grasper_u_max),
             "arm_u_max",
         )
-        self.grasper_kp = float(self.arm_params.grasper_kp[0])
-        self.grasper_kd = float(self.arm_params.grasper_kd[0])
-        self.vehicle_w_scale = 0.1
-        self.arm_w_scale = 1.0
         if 'real' not in robot_prefix:
             # Shared engineer-selected nominal model, independent of plant changes.
             model = NominalModel.from_profile(load_robot_dynamics_profile('dory_alpha', node))
@@ -137,16 +123,20 @@ class OgesModelbasedController(ControllerTemplate):
             self.alpha_params.step_model_params = model.arm_oges
             self.model_profile_sha256 = model.sha256
 
-    def bounded_arm_effort(self, arm_tau, grasper_tau):
-        effort = self.arm_vector(np.r_[arm_tau, grasper_tau], 'arm effort')
-        if not np.isfinite(effort).all():
-            raise ValueError('OGES returned nonfinite arm effort')
-        return np.clip(effort, self.arm_u_min, self.arm_u_max)
+        self.initialize_tuning()
 
     def _evaluate_policy(self, subsystem, args, dt):
         """Call the controller API; DR overrides only this final evaluation."""
         policy = getattr(self, subsystem + '_policy')
-        return np.asarray(policy(*args)[0], dtype=float).reshape(-1)
+        try:
+            command = np.asarray(policy(*args)[0], dtype=float).reshape(-1)
+        except RuntimeError as error:
+            raise ValueError(f'OGES {subsystem}: bounded CLF solver evaluation failed: {error}') from error
+        if not np.isfinite(command).all():
+            raise ValueError(
+                f'OGES {subsystem}: invalid bounded CLF output '
+                '(invalid inputs, actuator bounds, or numerical solver failure)')
+        return command
 
     def vehicle_controller(
         self,
@@ -169,33 +159,29 @@ class OgesModelbasedController(ControllerTemplate):
 
         F_i = g_i + C_i @ vr_i + Dp_i @ vr_i
         N_i = np.linalg.inv(np.asarray(H_i, dtype=float))
-        # Physical twists in world axes, not Euler-coordinate rates.
-        R = Rotation.from_euler('xyz', state[3:6]).as_matrix()
-        Rd = Rotation.from_euler('xyz', target_pos[3:6]).as_matrix()
-        Jk = np.zeros((6, 6))
-        Jk_ref = np.zeros((6, 6))
-        Jk[:3, :3] = Jk[3:, 3:] = R
-        Jk_ref[:3, :3] = Jk_ref[3:, 3:] = Rd
+        current_quaternion = Rotation.from_euler('xyz', state[3:6]).as_quat()[[3, 0, 1, 2]]
+        target_quaternion = Rotation.from_euler('xyz', target_pos[3:6]).as_quat()[[3, 0, 1, 2]]
+        native_state = np.r_[state[:3], current_quaternion, state[6:12]]
+        native_target = np.r_[target_pos[:3], target_quaternion]
 
         target_body_vel_ref = target_vel.copy()
         target_body_acc_ref = target_acc.copy()
-        tau_nullspace = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=float)
+        preferred_offset = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=float)
 
         vehicle_policy_args = [
-            state,
+            native_state,
             self.vehicle_weights,
             N_i,
             H_i,
             F_i,
-            target_pos,
+            native_target,
             target_body_vel_ref,
             target_body_acc_ref,
-            Jk,
-            Jk_ref,
             self.vehicle_w_scale,
             self.blue.u_min,
             self.blue.u_max,
-            tau_nullspace,
+            preferred_offset,
+            Dp_i,
         ]
 
         return self._evaluate_policy('vehicle', vehicle_policy_args, dt)
@@ -215,10 +201,6 @@ class OgesModelbasedController(ControllerTemplate):
 
         q_arm = q[: self.arm_dof]
         qdot_arm = q_dot[: self.arm_dof]
-        qref_arm = q_ref[: self.arm_dof]
-        dqref_arm = dq_ref[: self.arm_dof]
-        ddqref_arm = ddq_ref[: self.arm_dof]
-
         H_i = self.M_arm_matrix(q_arm, self.alpha_params.step_model_params)
         Cqot_i = self.Cqot_arm_vector(q_arm, qdot_arm, self.alpha_params.step_model_params)
         g_i = self.g_arm_vec(q_arm, self.alpha_params.step_model_params)
@@ -228,15 +210,11 @@ class OgesModelbasedController(ControllerTemplate):
         N_i = np.linalg.inv(np.asarray(H_i, dtype=float))
         Jk = np.eye(self.arm_dof, dtype=float)
         Jk_ref = np.eye(self.arm_dof, dtype=float)
-        tau_nullspace = np.zeros(self.arm_dof, dtype=float)
+        preferred_offset = np.zeros(self.arm_dof, dtype=float)
         arm_policy_args = [
-            np.concatenate((q_arm, qdot_arm)), self.arm_weights, N_i, H_i, F_i,
-            qref_arm, dqref_arm, ddqref_arm, Jk, Jk_ref, self.arm_w_scale,
-            self.arm_u_min[:self.arm_dof], self.arm_u_max[:self.arm_dof], tau_nullspace,
+            np.concatenate((q, q_dot)), self.arm_weights, N_i, H_i, F_i,
+            q_ref, dq_ref, ddq_ref, Jk, Jk_ref, self.arm_w_scale,
+            self.arm_u_min, self.arm_u_max, preferred_offset,
+            self.grasper_kp, self.grasper_kd,
         ]
-        arm_tau = self._evaluate_policy('arm', arm_policy_args, dt)
-
-        grasp_err = q_ref[-1] - q[-1]
-        grasp_d_err = dq_ref[-1] - q_dot[-1]
-        grasper_tau = self.grasper_kp * grasp_err + self.grasper_kd * grasp_d_err
-        return self.bounded_arm_effort(arm_tau, grasper_tau)
+        return self._evaluate_policy('arm', arm_policy_args, dt)

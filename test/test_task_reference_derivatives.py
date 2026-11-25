@@ -39,7 +39,7 @@ def test_accepted_ik_endpoint_clears_derivatives(axis, conversion_ok, turns, col
     from geometry_msgs.msg import Pose
     from scipy.spatial.transform import Rotation as R
     from simlab.motion_planning.kinematics.inverse.whole_body import EndpointIK
-    from simlab.uvms_parameters_sim import ReachParams as P
+    from simlab.controller_profiles import ARM_DEFAULTS as P
     from pathlib import Path
     r=robot();r.world_frame='world';r.prefix='robot_1_'
     r.ned_pose[5]=turns*2*np.pi+.15
@@ -128,7 +128,7 @@ def joint_switch_fixture():
 def test_joint_switch_holds_measured_state_and_rebases_markers():
     import numpy as np
     from simlab.uvms_backend import UVMSBackendCore as B
-    from simlab.uvms_parameters import ReachParams as P
+    from simlab.controller_profiles import ARM_DEFAULTS as P
     from simlab.utils.frames import PoseX
     from scipy.spatial.transform import Rotation as R
     r,b=joint_switch_fixture()
@@ -156,7 +156,7 @@ def test_joint_switch_holds_measured_state_and_rebases_markers():
     np.testing.assert_allclose(actual_world,np.array([expected.position.x,expected.position.y,expected.position.z])+
         vehicle_rot.apply(np.array(P.base_T0_new[:3])+arm_rot.apply(local[:3])),atol=1e-10)
     # The existing timer must not re-solve the held arm onto another IK branch.
-    B.plan_and_execute_task_trajectory_wrt_vehicle(b)
+    B.initialize_arm_target_from_feedback(b)
     np.testing.assert_array_equal(r.arm.q_command,r.state['q'])
 
 
@@ -177,12 +177,12 @@ def test_joint_markers_use_captured_targets_without_resubmitting_old_goal():
     from unittest.mock import Mock
     from geometry_msgs.msg import Pose
     from simlab.interactive_control import InteractiveControlsNode as UI
-    b=SimpleNamespace(robot_selected=object(),target_vehicle_pose=Pose(),
+    b=SimpleNamespace(robot_selected=object(),target_vehicle_pose=Pose(),arm_base_target_frame='arm_base',
         target_arm_base_endeffector_pose=Pose(),_vehicle_desired_pose_from_ik_=Pose(),
         set_vehicle_target=Mock(),set_task_target_arm_base=Mock())
     b.target_vehicle_pose.position.x=4.;b._vehicle_desired_pose_from_ik_.position.x=99.
     u=SimpleNamespace(uvms_backend=b,uv_marker=SimpleNamespace(name='uv',pose=None),
-        arm_base_task_marker=SimpleNamespace(name='arm',pose=None),server=Mock(),menu_handler=Mock(),
+        arm_base_task_marker=SimpleNamespace(name='arm',pose=None,header=SimpleNamespace(frame_id='')),server=Mock(),menu_handler=Mock(),
         _clear_markers=Mock(),_ensure_menu_control=Mock(),_configure_arm_marker_mode=Mock(),vehicle_marker_processFeedback=Mock(),
         arm_base_task_marker_processFeedback=Mock(),get_logger=Mock(return_value=Mock()))
     UI._apply_joint_control_mode(u,b.robot_selected,abort_motion=False)

@@ -43,8 +43,8 @@ import glob
 from typing import Sequence, Dict, Callable, Any, Optional
 from control_msgs.msg import DynamicInterfaceGroupValues
 from std_msgs.msg import Float64MultiArray
-from simlab.controller_msg import FullRobotMsg
-from simlab.controller_configuration import ControllerTrace
+from simlab.controller_msg import arm_effort_message, vehicle_wrench_message, vehicle_pwm_message
+from simlab.controller_trace import ControllerTrace
 from simlab.controllers.dr_oges import forward_dynamics_observations, reset_dynamics_observer
 from simlab.controllers import DEFAULT_CONTROLLER_CLASSES
 from simlab.dynamics_profiles import (
@@ -62,7 +62,7 @@ from simlab.motion_planning.kinematics.forward import load_forward_kinematics, t
 from simlab.motion_planning.kinematics.inverse.base import (
     IKCapability, ManipulatorIKRequest, WholeBodyIKRequest, validate_pose_endpoint,
 )
-from simlab.uvms_parameters import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 from simlab.utils.joint_limits import position_endpoints, velocity_limit
 from simlab.utils.frames import PoseX
 from tf2_ros import TransformException, Buffer
@@ -460,7 +460,7 @@ class Manipulator(Base):
         self.joints = [self.alpha_axis_e, self.alpha_axis_d, self.alpha_axis_c, self.alpha_axis_b]
         self.grasper = [self.alpha_axis_a]
 
-        self.q_command = ReachParams.joint_home.tolist()
+        self.q_command = ARM_DEFAULTS.joint_home.tolist()
         self.dq_command = np.zeros((4,)).tolist()
         self.ddq_command = np.zeros((4,)).tolist()
 
@@ -574,6 +574,7 @@ class Robot(Base):
         self._tf_waiting = {}
         self.task_based_controller = False
         self._arm_feedback_hold = False
+        self._arm_target_initialized = False
 
         self.dynamics_states_sub = None
         
@@ -1168,7 +1169,7 @@ class Robot(Base):
             raise ValueError('Arm IK requires fresh feedback and active controllers')
         result = self.manipulator_ik.solve_request(ManipulatorIKRequest(
             target_position, np.asarray(self.get_state()['q'], dtype=float)[:4],
-            self.ik_joint_lower, self.ik_joint_upper, ReachParams.tipOffset))
+            self.ik_joint_lower, self.ik_joint_upper, ARM_DEFAULTS.tipOffset))
         if not result.success:
             raise ValueError(result.message)
         joints = np.asarray(result.joints, dtype=float)
@@ -1454,10 +1455,10 @@ class Robot(Base):
         if active and callable(getattr(self, 'fk_eval', None)):
             reference = dict(reference)
             try:
-                actual_tool = tool_pose_from_sample(state, self.fk_eval, ReachParams.base_T0_new, ReachParams.tipOffset)
-                reference_tool = tool_pose_from_sample(reference, self.fk_eval, ReachParams.base_T0_new, ReachParams.tipOffset)
-                state['tool_geometry'] = {'mounting': np.asarray(ReachParams.base_T0_new).reshape(-1).tolist(),
-                                          'tip': np.asarray(ReachParams.tipOffset).reshape(-1).tolist()}
+                actual_tool = tool_pose_from_sample(state, self.fk_eval, ARM_DEFAULTS.base_T0_new, ARM_DEFAULTS.tipOffset)
+                reference_tool = tool_pose_from_sample(reference, self.fk_eval, ARM_DEFAULTS.base_T0_new, ARM_DEFAULTS.tipOffset)
+                state['tool_geometry'] = {'mounting': np.asarray(ARM_DEFAULTS.base_T0_new).reshape(-1).tolist(),
+                                          'tip': np.asarray(ARM_DEFAULTS.tipOffset).reshape(-1).tolist()}
                 state['tool_pose'] = actual_tool
                 reference['tool_pose'] = reference_tool
             except (KeyError, ValueError, RuntimeError, TypeError):
@@ -2024,12 +2025,9 @@ class Robot(Base):
                 wrench_body_6 = [0.0] * 6
             if not gate.allows_output('manipulator'):
                 arm_effort_5 = [0.0] * 5
-        container = FullRobotMsg(prefix=self.prefix)
-        container.set_vehicle_wrench(wrench_body_6)
-        container.set_arm_effort(arm_effort_5)
-
-        veh_msg = container.to_vehicle_dynamic_group(self.node.get_clock().now().to_msg())
-        arm_msg = container.to_arm_effort_array()
+        veh_msg = vehicle_wrench_message(
+            self.prefix, wrench_body_6, self.node.get_clock().now().to_msg())
+        arm_msg = arm_effort_message(arm_effort_5)
 
         self.vehicle_effort_command_publisher.publish(veh_msg)
         self.manipulator_effort_command_publisher.publish(arm_msg)
@@ -2128,9 +2126,7 @@ class Robot(Base):
 
     def publish_vehicle_pwms(self,
                              pwm_thruster_8: Sequence[float]):
-        container = FullRobotMsg(prefix=self.prefix)
-        container.set_vehicle_pwm(pwm_thruster_8)
-        vehicle_pwm = container.to_vehicle_pwm()
+        vehicle_pwm = vehicle_pwm_message(pwm_thruster_8)
         self.vehicle_pwm_command_publisher.publish(vehicle_pwm)
 
     def listener_callback(self, msg: DynamicJointState):
@@ -2979,8 +2975,8 @@ class Robot(Base):
                 raise ValueError("task vehicle bounds unavailable")
             target_rot = aligned_target_rotation(target_rot, self.ik_tool_axis)
             request = WholeBodyIKRequest(
-                q, world_pose, p_des, target_rot, ReachParams.base_T0_new,
-                ReachParams.tipOffset, self.ik_joint_lower, self.ik_joint_upper,
+                q, world_pose, p_des, target_rot, ARM_DEFAULTS.base_T0_new,
+                ARM_DEFAULTS.tipOffset, self.ik_joint_lower, self.ik_joint_upper,
                 self.ik_position_tolerance, self.ik_orientation_tolerance,
                 base_align_weight=self.ik_base_align_w,
                 vehicle_bounds=self.task_vehicle_bounds_provider())
@@ -3922,7 +3918,7 @@ class Robot(Base):
         self.pose_command = [0.0] * 6
         self.body_vel_command = [0.0] * 6
         self.body_acc_command = [0.0] * 6
-        self.arm.q_command = ReachParams.joint_home.tolist()
+        self.arm.q_command = ARM_DEFAULTS.joint_home.tolist()
         self.arm.dq_command = np.zeros((4,), dtype=float).tolist()
         self.arm.ddq_command = np.zeros((4,), dtype=float).tolist()
         self.arm.close_grasper()

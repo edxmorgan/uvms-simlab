@@ -212,8 +212,8 @@ def test_pid_task_endpoint_uses_nearest_equivalent_heading():
     """Actual PID must not unwind accumulated waypoint turns for an IK endpoint."""
     import casadi as ca
     from pathlib import Path
-    from simlab.uvms_parameters import select_robot_params
-    _, params = select_robot_params('robot_1_')
+    from simlab.controller_profiles import select_controller_defaults
+    _, params = select_controller_defaults('robot_1_')
     pid = ca.Function.load(str(Path(__file__).parents[1] /
         'resource/model_functions/vehicle/uv_reg_pid_controller.casadi'))
     robot = Robot.__new__(Robot)
@@ -223,5 +223,6 @@ def test_pid_task_endpoint_uses_nearest_equivalent_heading():
         target = np.zeros(6)
         target[5] = robot.normalize_angle(.3, state[5])
         output = pid(params.model_params, np.ones(6), np.zeros(6), np.zeros(6),
-                     np.zeros(6), state, target, np.zeros(6), .01)
+                     np.zeros(6), state, target, np.zeros(6), .01,
+                     params.i_limit, params.u_min, params.u_max)
         np.testing.assert_allclose(float(output[0][5]), .1, atol=1e-12)

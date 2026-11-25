@@ -5,7 +5,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 from simlab.motion_planning.kinematics.forward import tool_pose_from_sample
 from simlab.motion_planning.kinematics.forward import load_forward_kinematics
-from simlab.uvms_parameters import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 
 
 @pytest.fixture
@@ -14,7 +14,7 @@ def fk():
 
 
 def tool(sample, fk):
-    return tool_pose_from_sample(sample, fk, ReachParams.base_T0_new, ReachParams.tipOffset)
+    return tool_pose_from_sample(sample, fk, ARM_DEFAULTS.base_T0_new, ARM_DEFAULTS.tipOffset)
 
 
 def test_vehicle_translation_maps_ned_to_nwu_without_changing_tool_rotation(fk):

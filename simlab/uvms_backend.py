@@ -18,7 +18,7 @@ import copy
 import json
 import textwrap
 from datetime import datetime
-from simlab.uvms_parameters import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 from rclpy.node import Node
 from rclpy.parameter import Parameter as NodeParameter
 from rclpy.time import Time
@@ -196,7 +196,7 @@ class UVMSBackendCore:
         self.target_arm_base_marker_tf_timer = self.node.create_timer(1.0 / 20.0, self.target_arm_base_tf_timer_callback)
         self.target_endeffector_in_world_tf_timer = self.node.create_timer(1.0 / 20.0, self.target_endeffector_in_world_tf_timer_callback)
         self.vehicle_target_cloud_timer = self.node.create_timer(1.0 / 20.0, self.vehicle_target_cloud_timer_callback)
-        self.task_on_vehicle_solve_timer = self.node.create_timer(1.0 / 20.0, self.plan_and_execute_task_trajectory_wrt_vehicle)
+        self.arm_target_initialization_timer = self.node.create_timer(1.0 / 20.0, self.initialize_arm_target_from_feedback)
         self.robot_metrics_overlay_timer = self.node.create_timer(1.0 / 20.0, self.publish_robot_metrics_overlay_callback)
         self.research_overlay_timer = self.node.create_timer(1.0, self.publish_research_overlay_callback)
         
@@ -305,7 +305,7 @@ class UVMSBackendCore:
         self._create_backend_api_services()
 
     def close(self) -> None:
-        self._disable_dynamic_replanning()
+        self.dynamic_replanning_enabled = False
         self.dynamic_replanners.clear()
         if self.dynamic_replanner_timer is not None:
             self.dynamic_replanner_timer.cancel()
@@ -466,7 +466,14 @@ class UVMSBackendCore:
 
     def _controller_configuration_callback(self, request, response):
         from simlab.controller_configuration import controller_configuration
+        from simlab.controllers import DEFAULT_CONTROLLER_CLASSES
         try:
+            if request.operation == 'list':
+                response.configuration_json = json.dumps({'robots': [
+                    {'index': i, 'prefix': robot.prefix, 'controllers': [cls.registry_name for cls in DEFAULT_CONTROLLER_CLASSES
+                        if cls.tuning_fields and cls.registry_name in robot.list_controllers()]} for i, robot in enumerate(self.robots)]})
+                response.success, response.message = True, 'available robots'
+                return response
             robot = self._robot_for_api(request.robot_index)
             if robot is None:
                 raise ValueError('invalid robot_index')
@@ -551,9 +558,9 @@ class UVMSBackendCore:
         try:
             world_pose = np.r_[xyz, Rotation.from_quat(quat).as_euler('xyz')]
             arm_local = np.asarray(robot.fk_eval(joints, np.zeros(6), np.zeros(6),
-                ReachParams.tipOffset)[-1], dtype=float).ravel()
-            arm_world = np.asarray(robot.fk_eval(joints, ReachParams.base_T0_new, world_pose,
-                ReachParams.tipOffset)[-1], dtype=float).ravel()
+                ARM_DEFAULTS.tipOffset)[-1], dtype=float).ravel()
+            arm_world = np.asarray(robot.fk_eval(joints, ARM_DEFAULTS.base_T0_new, world_pose,
+                ARM_DEFAULTS.tipOffset)[-1], dtype=float).ravel()
             if not np.all(np.isfinite(np.r_[world_pose, arm_local, arm_world])):
                 raise ValueError('nonfinite FK')
             arm_marker = PoseX.from_pose(xyz=arm_local[:3], rot=arm_local[3:],
@@ -572,6 +579,7 @@ class UVMSBackendCore:
         robot.arm.q_command = joints.tolist()
         robot._clear_task_reference_derivatives()
         robot._arm_feedback_hold = True  # do not re-solve a held pose on another IK branch
+        robot._arm_target_initialized = True
         robot.enable_planner_output()
         self.target_vehicle_pose = vehicle_world
         self.target_arm_base_endeffector_pose = arm_marker
@@ -800,8 +808,17 @@ class UVMSBackendCore:
         self.set_robot_selected(robot.k_robot)
         if not self.is_valid_arm_base_task(pose):
             return False, f"arm-base task target rejected for {robot.prefix}: outside reachable workspace"
-        self.target_arm_base_endeffector_pose = pose
-        robot._arm_feedback_hold = False  # explicit, validated target replaces hold
+        try:
+            joints = robot.manipulator_inverse_kinematics(
+                np.array([pose.position.x, pose.position.y, pose.position.z]))
+        except (ValueError, RuntimeError) as error:
+            return False, f'Arm IK rejected; previous target retained: {error}'
+        # Commit the marker and command together only after successful IK.
+        self.target_arm_base_endeffector_pose = copy.deepcopy(pose)
+        if not robot.task_based_controller:
+            robot.arm.q_command = joints
+        robot._arm_target_initialized = True
+        robot._arm_feedback_hold = False
         return True, f"arm-base task target set for {robot.prefix}"
 
     def add_vehicle_waypoint_for_robot(
@@ -1670,15 +1687,13 @@ class UVMSBackendCore:
         self.target_vehicle_pose = Pose()
         self.target_vehicle_pose.orientation.w = 1.0
         self.target_arm_base_endeffector_pose = Pose()
-        self.target_arm_base_endeffector_pose.position.x = ReachParams.endeffector_wrt_base_home[0]
-        self.target_arm_base_endeffector_pose.position.y = ReachParams.endeffector_wrt_base_home[1]
-        self.target_arm_base_endeffector_pose.position.z = ReachParams.endeffector_wrt_base_home[2]
         self.target_arm_base_endeffector_pose.orientation.w = 1.0
         self.target_world_endeffector_pose = Pose()
         self.target_world_endeffector_pose.orientation.w = 1.0
 
     def reset_selected_robot_targets(self):
         self.initialise_target_Poses()
+        self.selected_robot._arm_target_initialized = False
         self.node.get_logger().info(
             f"Reset planner and marker targets for {self.selected_robot.prefix}."
         )
@@ -1922,31 +1937,42 @@ class UVMSBackendCore:
                 active_index=mission.active_display_index(),
             )
 
-    def solve_execute_inverse_kinematics_wrt_vehicle_frame(self, task_pose:Pose):
-        msg = {'is_success':False,'result':None}
-        if self.is_valid_arm_base_task(task_pose):
-            try:
-                q_ik_sol = self.robot_selected.manipulator_inverse_kinematics(
-                    np.array([task_pose.position.x, task_pose.position.y, task_pose.position.z]))
-            except (ValueError, RuntimeError) as error:
-                self.node.get_logger().warn(f'Arm IK rejected; previous target retained: {error}',
-                                            throttle_duration_sec=2.)
-                return msg
-            msg['is_success'] = True
-            msg['result'] = q_ik_sol
-        return msg
-
-    def plan_and_execute_task_trajectory_wrt_vehicle(self):
-        if getattr(self, "scene_transition", False):
+    def initialize_arm_target_from_feedback(self):
+        """Seed the selected arm marker once; initialization is not an IK request."""
+        robot = self.robot_selected
+        if robot is None or getattr(robot, '_arm_target_initialized', False):
             return
-        if getattr(self.robot_selected, "_arm_feedback_hold", False):
+        if getattr(self, 'scene_transition', False):
             return
-        if self.robot_selected.sim_reset_hold:
+        gate = getattr(robot, 'execution_gate', None)
+        if gate is None or not gate.ready():
             return
-        if not self.robot_selected.task_based_controller:
-            msg = self.solve_execute_inverse_kinematics_wrt_vehicle_frame(self.target_arm_base_endeffector_pose)
-            if msg['is_success']:
-                self.robot_selected.arm.q_command = msg['result']
+        state = robot.get_state()
+        joints = np.asarray(state['q'], dtype=float)[:4]
+        if joints.shape != (4,) or not np.isfinite(joints).all():
+            return
+        try:
+            local = np.asarray(robot.fk_eval(joints, np.zeros(6), np.zeros(6),
+                ARM_DEFAULTS.tipOffset)[-1], dtype=float).ravel()
+            if local.shape != (7,) or not np.isfinite(local).all():
+                raise ValueError('invalid measured arm FK')
+            marker = PoseX.from_pose(xyz=local[:3], rot=local[3:],
+                rot_rep='quat_wxyz', frame='NWU').get_pose_as_Pose_msg()
+        except (ValueError, RuntimeError) as error:
+            self.node.get_logger().warn(f'Arm target initialization pending: {error}',
+                                       throttle_duration_sec=2.)
+            return
+        self.target_arm_base_endeffector_pose = marker
+        robot._arm_target_initialized = True
+        # The marker reflects feedback. It must not replace a teleop/task command.
+        if robot.control_mode == ControlMode.PLANNER and not robot.task_based_controller:
+            robot.arm.q_command = joints.tolist()
+            robot.arm.dq_command = [0.] * 4
+            robot.arm.ddq_command = [0.] * 4
+            robot._arm_feedback_hold = True
+        notify = getattr(self, 'on_targets_reset', None)
+        if notify is not None:
+            notify()
 
     def plan_task_trajectory(self):
         if self.robot_selected.sim_reset_hold:

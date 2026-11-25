@@ -6,12 +6,12 @@ import numpy as np
 
 from simlab.motion_planning.kinematics.forward.tool_wrench import ToolWrenchMapper
 from simlab.task_wrench_estimation import infer_wrench, TaskWrenchObserver
-from simlab.uvms_parameters_sim import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 
 
 def mapper():
     return ToolWrenchMapper(Path(__file__).parents[1]/'resource',
-                            ReachParams.base_T0_new, ReachParams.tipOffset)
+                            ARM_DEFAULTS.base_T0_new, ARM_DEFAULTS.tipOffset)
 
 
 def test_recovery_frames_and_covariance():

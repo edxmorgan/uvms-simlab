@@ -6,11 +6,15 @@ import casadi as ca
 import numpy as np
 
 from simlab.controllers.base import ControllerTemplate
-from simlab.uvms_parameters import select_robot_params
+from simlab.controller_profiles import select_controller_defaults
 
 
 class SlidingModeController(ControllerTemplate):
     name = registry_name = 'SMC'
+    tuning_fields = {f'{part}_{field}': dict(component=part, minimum=0.0, shape=[5 if part == 'arm' else 6],
+                        **({'exclusive_minimum': 0.0} if field in ('surface', 'boundary') else {}))
+                     for part in ('arm', 'vehicle')
+                     for field in ('surface', 'damping', 'switching', 'boundary')}
     lazy_initialization = True
     configuration_fields = (
         'vehicle_surface', 'vehicle_damping', 'vehicle_switching', 'vehicle_boundary',
@@ -32,25 +36,7 @@ class SlidingModeController(ControllerTemplate):
             str(model_directory / 'arm/arm_sliding_mode_controller.casadi')
         )
 
-        arm, vehicle = select_robot_params(robot_prefix)
-        self.vehicle_surface = self.finite(vehicle.smc_surface, 6, 'vehicle surface')
-        self.vehicle_damping = self.finite(vehicle.smc_damping, 6, 'vehicle damping')
-        self.vehicle_switching = self.finite(vehicle.smc_switching, 6, 'vehicle switching')
-        self.vehicle_boundary = self.finite(vehicle.smc_boundary, 6, 'vehicle boundary')
-        self.arm_surface = self.finite(arm.smc_surface, 5, 'arm surface')
-        self.arm_damping = self.finite(arm.smc_damping, 5, 'arm damping')
-        self.arm_switching = self.finite(arm.smc_switching, 5, 'arm switching')
-        self.arm_boundary = self.finite(arm.smc_boundary, 5, 'arm boundary')
-
-        for gains in (self.vehicle_surface, self.vehicle_boundary,
-                      self.arm_surface, self.arm_boundary):
-            if np.any(gains <= 0):
-                raise ValueError('SMC surface and boundary gains must be positive')
-        for gains in (self.vehicle_damping, self.vehicle_switching,
-                      self.arm_damping, self.arm_switching):
-            if np.any(gains < 0):
-                raise ValueError('SMC damping and switching gains must be nonnegative')
-
+        arm, vehicle = select_controller_defaults(robot_prefix)
         self.vehicle_model_params = self.finite(vehicle.model_params, 27, 'vehicle model')
         self.arm_model_params = self.finite(arm.sim_p, 75, 'arm model')
         self.gripper_parameters = self.finite(arm.gripper_model, 3, 'gripper model')
@@ -68,6 +54,8 @@ class SlidingModeController(ControllerTemplate):
             raise ValueError('SMC export requires a zero-current nominal model')
         if self.gripper_parameters[0] <= 0 or np.any(self.gripper_parameters[1:] < 0):
             raise ValueError('Invalid SMC gripper model')
+
+        self.initialize_tuning()
 
     @classmethod
     def finite(cls, values, size, label):
@@ -101,9 +89,10 @@ class SlidingModeController(ControllerTemplate):
             self.vehicle_damping,
             self.vehicle_switching,
             self.vehicle_boundary,
+            self.uv_u_min,
+            self.uv_u_max,
         )
-        wrench = self.finite(result[0], 6, 'vehicle wrench')
-        return np.clip(wrench, self.uv_u_min, self.uv_u_max)
+        return self.finite(result[0], 6, 'vehicle wrench')
 
     def arm_controller(self, q, q_dot, q_ref, dq_ref, ddq_ref, dt):
         result = self.arm_function(
@@ -121,5 +110,4 @@ class SlidingModeController(ControllerTemplate):
             self.arm_model_params,
             self.gripper_parameters,
         )
-        effort = self.finite(result[0], 5, 'arm effort')
-        return np.clip(effort, self.arm_u_min, self.arm_u_max)
+        return self.finite(result[0], 5, 'arm effort')

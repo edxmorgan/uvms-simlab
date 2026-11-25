@@ -133,18 +133,34 @@ class DistributionallyRobustOgesController(OgesModelbasedController):
     def _evaluate_policy(self, subsystem, args, dt):
         control = super()._evaluate_policy(subsystem, args, dt)
         self._expire_disturbance(subsystem)
-        state, weights, _, H, F, reference, velocity, acceleration, J, J_ref, scale, lower, upper, _ = args
+        if subsystem == 'vehicle':
+            from scipy.spatial.transform import Rotation
+            state, weights, _, H, F, reference, velocity, acceleration, scale, lower, upper, _, _ = args
+            R = Rotation.from_quat(np.asarray(state)[[4, 5, 6, 3]]).as_matrix()
+            Rd = Rotation.from_quat(np.asarray(reference)[[4, 5, 6, 3]]).as_matrix()
+            J, J_ref = np.zeros((6, 6)), np.zeros((6, 6))
+            J[:3, :3] = J[3:, 3:] = R
+            J_ref[:3, :3] = J_ref[3:, 3:] = Rd
+            state = np.r_[state[:3], np.zeros(3), state[7:]]
+            reference = np.r_[reference[:3], np.zeros(3)]
+        else:
+            state, weights, _, H, F, reference, velocity, acceleration, J, J_ref, scale, lower, upper, _, _, _ = args
+            n = self.arm_dof
+            state = np.r_[state[:n], state[n+1:2*n+1]]
+            reference, velocity, acceleration = reference[:n], velocity[:n], acceleration[:n]
+            lower, upper = lower[:n], upper[:n]
         model = self.uv_oges if subsystem == 'vehicle' else self.arm_oges
         n = 6 if subsystem == 'vehicle' else self.arm_dof
         A, b, _ = model.A_b_V_func(
             state[:n], state[n:], reference, velocity, J_ref, acceleration,
             weights, J, scale)
         result = getattr(self, subsystem + '_dr_projector').project(
-            u_nominal=control, A=np.asarray(A).ravel(), b=float(b),
+            u_nominal=control[:n], A=np.asarray(A).ravel(), b=float(b),
             H=np.asarray(H), F=np.asarray(F).ravel(), u_min=lower, u_max=upper,
             dt=dt)
         setattr(self, 'last_' + subsystem + '_dr_result', result)
-        return result.control
+        return (result.control if subsystem == 'vehicle'
+                else np.r_[result.control, control[n:]])
 
 
 @dataclass(frozen=True)

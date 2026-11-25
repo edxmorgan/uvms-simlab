@@ -29,6 +29,22 @@ exports and testing.
 - `resource/`: model exports, profiles and assets.
 - `uvms_rl/`: batch environments, tasks and training.
 
+## Controller configuration
+
+Tuning defaults live in `resource/controller_profiles/defaults.yaml`. Each controller
+owns its `tuning_fields` declaration; startup profiles and live edits use the same
+validator. This applies to PID, InvDyn, SMC and the optional OGES/DR-OGES adapters.
+A saved profile can be loaded with the ROS parameter
+`<robot_prefix><registry_name_lowercase>_profile` (for example,
+`robot_real_pid_profile` or `robot_real_dr-ours_profile`). The optional controllers
+still require the separately installed private dependency.
+
+`controller_profiles.py` handles YAML, `controller_configuration.py` handles the
+backend request, and `controller_tuning.py` renders the declared fields. Command
+serialization belongs to `controller_msg.py`; recorded context and performance
+telemetry belong to `controller_trace.py`. Neither adds controller equations.
+Profiles are loaded at startup or on explicit request, never in the control loop.
+
 ## License
 
 [AGPL-3.0-or-later](LICENSE). Imported assets retain their bundled licenses.

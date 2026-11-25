@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import Mock
 import casadi as ca
@@ -11,7 +12,7 @@ from simlab.controllers.sliding_mode import SlidingModeController
 def controller(monkeypatch):
     monkeypatch.setattr('ament_index_python.get_package_share_directory',
                         lambda _: str(Path(__file__).parents[1]/'resource'))
-    c = LowLevelInvDynController(Mock(), 4, 'robot_real_')
+    c = LowLevelInvDynController(Mock(get_parameter=lambda _: SimpleNamespace(value='')), 4, 'robot_real_')
     c.arm_u_min = np.full(5, -1e6)
     c.arm_u_max = np.full(5, 1e6)
     return c
@@ -19,7 +20,7 @@ def controller(monkeypatch):
 
 def test_complete_bias_matches_existing_smc(controller):
     c = controller
-    smc = SlidingModeController(Mock(), 4, 'robot_real_')
+    smc = SlidingModeController(Mock(get_parameter=lambda _: SimpleNamespace(value='')), 4, 'robot_real_')
     smc.arm_u_min, smc.arm_u_max = c.arm_u_min, c.arm_u_max
     smc.arm_switching = np.zeros(5)
     q = np.array([3.1, .7, .4, 2.1, .01])

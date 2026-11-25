@@ -71,7 +71,9 @@ def test_simulation_default_model_matches_native_nominal_profile():
     from simlab.controllers.oges import OgesModelbasedController
     nominal = NominalModel.from_profile(load_robot_dynamics_profile('dory_alpha'))
     for cls in (OgesModelbasedController, DistributionallyRobustOgesController):
-        obj = cls(Mock(), robot_prefix='robot_1_')
+        node = Mock()
+        node.get_parameter.return_value.value = ''
+        obj = cls(node, robot_prefix='robot_1_')
         np.testing.assert_array_equal(obj.alpha_params.step_model_params, nominal.arm_oges)
         np.testing.assert_array_equal(obj.blue.sim_p, nominal.vehicle_oges)
         assert obj.model_profile_sha256 == nominal.sha256
@@ -126,6 +128,7 @@ def test_reset_staleness_and_invalid_telemetry(subsystem):
 def paired_oges(request):
     from simlab.controllers.oges import OgesModelbasedController
     node = Mock()
+    node.get_parameter.return_value.value = ''
     node.get_clock().now().nanoseconds = 0
     return (OgesModelbasedController(node, robot_prefix=request.param),
             DistributionallyRobustOgesController(node, robot_prefix=request.param))
@@ -159,14 +162,16 @@ def test_inactive_dr_matches_oges_over_moving_sequence(paired_oges, evidence):
         target = state[:6] + rng.normal(0, .05, 6)
         vr, ar = rng.normal(0, .04, (2, 6))
         dt = [.005, .02, .05, .12][k % 4]
-        np.testing.assert_array_equal(
-            nominal.vehicle_controller(state, target, vr, ar, dt),
-            robust.vehicle_controller(state, target, vr, ar, dt))
-        np.testing.assert_array_equal(
-            nominal.arm_controller(q, dq, qr, dqr, ddqr, dt),
-            robust.arm_controller(q, dq, qr, dqr, ddqr, dt))
-        assert robust.last_arm_dr_result.robust_margin == 0
-        assert robust.last_vehicle_dr_result.robust_margin == 0
+        for subsystem, arguments in (
+                ('vehicle', (state, target, vr, ar, dt)),
+                ('arm', (q, dq, qr, dqr, ddqr, dt))):
+            nominal_call = getattr(nominal, subsystem + '_controller')
+            robust_call = getattr(robust, subsystem + '_controller')
+            expected = nominal_call(*arguments)
+            actual = robust_call(*arguments)
+            assert np.isfinite(expected).all() and np.isfinite(actual).all()
+            np.testing.assert_array_equal(expected, actual)
+            assert getattr(robust, 'last_' + subsystem + '_dr_result').robust_margin == 0
 
 
 def test_shared_model_update_resets_nominal_and_dr_state(paired_oges):

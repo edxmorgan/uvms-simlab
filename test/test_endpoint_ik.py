@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation as R
 from simlab.motion_planning.kinematics.inverse.whole_body import EndpointIK
-from simlab.uvms_parameters_sim import ReachParams as P
+from simlab.controller_profiles import ARM_DEFAULTS as P
 
 ROOT=Path(__file__).resolve().parents[1]/'resource'
 

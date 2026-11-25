@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 import numpy as np
 from builtin_interfaces.msg import Time
-from simlab.controller_configuration import ControllerTrace
+from simlab.controller_trace import ControllerTrace
 
 
 class Controller:

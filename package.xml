@@ -35,6 +35,7 @@
   <exec_depend>python3-collada</exec_depend>
   <exec_depend version_gte="0.1.0">ros2_control_blue_reach_5</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>python3-tk</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-matplotlib</exec_depend>

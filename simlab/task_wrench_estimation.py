@@ -9,7 +9,7 @@ from rclpy.qos import qos_profile_sensor_data
 from simlab.msg import TaskWrenchEstimate
 from simlab.disturbance_waveforms import DOFS
 from simlab.motion_planning.kinematics.forward.tool_wrench import ToolWrenchMapper
-from simlab.uvms_parameters_sim import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 
 
 def infer_wrench(mapper, joints, estimates, variances, covariance=None):
@@ -96,7 +96,7 @@ class TaskWrenchObserver:
                 variances.append(data.get('estimated_disturbance.variance.'+key, np.nan))
             if self.mapper is None:
                 self.mapper = ToolWrenchMapper(get_package_share_directory('simlab'),
-                                              ReachParams.base_T0_new, ReachParams.tipOffset)
+                                              ARM_DEFAULTS.base_T0_new, ARM_DEFAULTS.tipOffset)
             covariance = np.diag(variances)
             full_blocks = {}
             for label, suffix, start, count in [('vehicle', 'IOs', 0, 6),

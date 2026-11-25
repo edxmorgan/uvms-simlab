@@ -3,13 +3,13 @@ from pathlib import Path
 import casadi as ca
 import numpy as np
 from simlab.controllers.pid import LowLevelPidController
-from simlab.uvms_parameters import select_robot_params
+from simlab.controller_profiles import select_controller_defaults
 
 
 def controller():
     pid = object.__new__(LowLevelPidController)
     pid.arm_dof = 4
-    p, _ = select_robot_params('robot_real_')
+    p, _ = select_controller_defaults('robot_real_')
     root = Path(__file__).resolve().parents[1]/'resource/model_functions/arm/arm_pid.casadi'
     pid.arm_pid_controller = ca.Function.load(str(root))
     pid.arm_model_params = p.sim_p
@@ -51,12 +51,15 @@ def test_integral_accumulates_unsaturated_error_and_stops_at_limit():
     assert pid.arm_pid_i_buffer[0] < before
 
 
-def test_startup_gains_preserve_gripper_and_effort_limits():
+def test_startup_gains_preserve_gripper_and_effort_limits(tmp_path):
     import rclpy
     from rclpy.parameter import Parameter
+    from simlab.controller_profiles import write_profile
+    path = tmp_path / "gains.yaml"
+    write_profile(path, "PID", {"arm_ki": [1., 1., .5, .25, 0.]})
     rclpy.init()
     node = rclpy.create_node('pid_startup_test', parameter_overrides=[
-        Parameter('robot_real_pid_arm_ki', value=[1., 1., .5, .25])])
+        Parameter('robot_real_pid_profile', value=str(path))])
     try:
         pid = LowLevelPidController(node, robot_prefix='robot_real_')
         np.testing.assert_allclose(pid.arm_ki, [1., 1., .5, .25, 0.])
