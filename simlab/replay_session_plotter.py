@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import json
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -35,13 +36,6 @@ VEHICLE_WRENCH = (
 )
 VEHICLE_POSE_NAMES = tuple(name for name, _ in VEHICLE_POSE)
 VEHICLE_WRENCH_NAMES = tuple(name for name, _ in VEHICLE_WRENCH)
-
-
-def latest_csv(directory: Path) -> Path:
-    csvs = sorted(directory.glob("*.csv"), key=lambda path: path.stat().st_mtime)
-    if not csvs:
-        raise FileNotFoundError(f"No CSV files found in {directory}")
-    return csvs[-1]
 
 
 def has_columns(frame: pd.DataFrame, columns: list[str]) -> bool:
@@ -131,19 +125,51 @@ def replay_kind(frame: pd.DataFrame) -> str:
     return "replay"
 
 
-def resolve_csv_path(csv: str | Path | None, script_dir: Path | None = None) -> Path:
-    script_dir = Path(__file__).resolve().parent if script_dir is None else script_dir
-    if csv:
-        csv_path = Path(csv)
-    else:
-        candidates = [
-            Path.cwd() / "recordings/replay_sessions",
-            Path("~/ros_ws/recordings/replay_sessions").expanduser(),
-            script_dir / "replay_sessions",
-            script_dir,
-        ]
-        csv_path = latest_csv(next((path for path in candidates if path.is_dir()), script_dir))
-    return csv_path.expanduser().resolve()
+def resolve_session_path(session=None):
+    if session:
+        path = Path(session).expanduser().resolve()
+        return path / 'mcap' if (path / 'mcap').is_dir() else path
+    root = Path('~/ros_ws/recordings').expanduser()
+    bags = list(root.glob('*/mcap/metadata.yaml'))
+    if not bags:
+        raise FileNotFoundError(f'No MCAP sessions found in {root}')
+    return max(bags, key=lambda path: path.stat().st_mtime).parent
+
+
+def load_session_frame(path, robot_prefix=None, pass_index=None, replay_id=None):
+    """Read authoritative replay samples; explicit CSVs support historical data."""
+    path = Path(path)
+    if path.suffix.lower() == '.csv':
+        return pd.read_csv(path)
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+    from std_msgs.msg import String
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(path), storage_id='mcap'),
+                rosbag2_py.ConverterOptions('', ''))
+    rows = []
+    groups = set()
+    while reader.has_next():
+        topic, data, _ = reader.read_next()
+        if not topic.endswith('/replay/session'):
+            continue
+        event = json.loads(deserialize_message(data, String).data)
+        if event.get('schema') != 'simlab.replay_session.v1' or event.get('event') != 'sample':
+            continue
+        if robot_prefix is not None and event.get('robot_prefix') != robot_prefix:
+            continue
+        if pass_index is not None and event.get('pass_index') != pass_index:
+            continue
+        if replay_id is not None and event.get('replay_id') != replay_id:
+            continue
+        groups.add((event.get('robot_prefix'), event.get('profile'), event.get('pass_index'), event.get('replay_id')))
+        rows.append(event['row'])
+    if len(groups) > 1:
+        raise ValueError(f'Multiple replay passes found: {sorted(groups, key=str)}. '
+                         'Select --robot-prefix, --pass-index, or --replay-id.')
+    if not rows:
+        raise ValueError(f'No matching replay samples found in {path}')
+    return pd.DataFrame(rows)
 
 
 def build_plot(
@@ -153,8 +179,11 @@ def build_plot(
     vehicle_pose: str = "all",
     vehicle_wrench: str = "all",
     only: str = "all",
+    robot_prefix=None,
+    pass_index=None,
+    replay_id=None,
 ):
-    frame = pd.read_csv(csv_path)
+    frame = load_session_frame(csv_path, robot_prefix, pass_index, replay_id)
     if time_col not in frame.columns:
         raise KeyError(f"Missing time column: {time_col}")
 
@@ -206,12 +235,12 @@ def build_plot(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Plot a CmdReplay session CSV.")
+    parser = argparse.ArgumentParser(description="Plot CmdReplay samples from an MCAP session.")
     parser.add_argument(
-        "csv",
+        "session",
         nargs="?",
         type=Path,
-        help="Replay session CSV. Defaults to newest CSV in recordings/replay_sessions.",
+        help="Session folder, MCAP bag, or historical CSV. Defaults to newest MCAP session.",
     )
     parser.add_argument(
         "--time",
@@ -240,9 +269,12 @@ def main() -> None:
         default="all",
         help="Limit plot groups.",
     )
+    parser.add_argument('--robot-prefix', default=None)
+    parser.add_argument('--pass-index', type=int, default=None)
+    parser.add_argument('--replay-id', default=None)
     args = parser.parse_args()
 
-    csv_path = resolve_csv_path(args.csv)
+    csv_path = resolve_session_path(args.session)
     build_plot(
         csv_path=csv_path,
         time_col=args.time,
@@ -250,6 +282,9 @@ def main() -> None:
         vehicle_pose=args.vehicle_pose,
         vehicle_wrench=args.vehicle_wrench,
         only=args.only,
+        robot_prefix=args.robot_prefix,
+        pass_index=args.pass_index,
+        replay_id=args.replay_id,
     )
     plt.show()
 

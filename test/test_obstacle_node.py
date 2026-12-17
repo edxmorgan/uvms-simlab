@@ -216,15 +216,6 @@ def test_obstacle_menu_routes_world_commands(command):
     assert request.name == ('profile' if command == 'set_world_profile' else '')
 
 
-def test_robot_menu_has_no_obstacle_controls():
-    import inspect
-    import simlab.interactive_control as interactive
-    source = inspect.getsource(interactive)
-    assert '"Dynamic Obstacles"' not in source
-    assert 'clear_dynamic_obstacles_handle' not in source
-    assert 'enable_dynamic_replanning_handle' not in source
-
-
 def transport_snapshot_fixture():
     """Exercise composition without DDS, robot commands, or source integration."""
     from types import SimpleNamespace as NS

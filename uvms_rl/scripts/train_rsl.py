@@ -37,7 +37,7 @@ def _pretrain_with_teacher(runner: OnPolicyRunner, env: RslRlUvmsEnv, trainer: d
         lr=float(teacher.get("pretrain_learning_rate", 1.0e-3)),
     )
     obs = env.reset().to(runner.device)
-    print("teacher_pretrain", f"name=pd_hover", f"steps={steps}")
+    print("teacher_pretrain", "name=pd_hover", f"steps={steps}")
     for step in range(steps):
         with torch.no_grad():
             actor_critic.update_normalization(obs)

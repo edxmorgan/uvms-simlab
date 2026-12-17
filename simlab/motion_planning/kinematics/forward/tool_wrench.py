@@ -4,15 +4,13 @@ J rows: tool-origin linear/angular velocity in vehicle FLU axes.
 J columns at world=0: base FLU linear/angular velocity, then arm edcb rates.
 The simulator accepts FRD base loads; arm coordinates are unchanged.
 """
-from pathlib import Path
-import casadi as ca
 import numpy as np
+from . import load_tool_geometric_jacobian
 
 
 class ToolWrenchMapper:
     def __init__(self, resource_directory, mounting, tip):
-        self.evaluate = ca.Function.load(str(Path(resource_directory)/
-            'model_functions/arm/tool_geometric_jacobian.casadi'))
+        self.evaluate = load_tool_geometric_jacobian(resource_directory)
         self.mounting = np.asarray(mounting, dtype=float)
         self.tip = np.asarray(tip, dtype=float)
         self.velocity_conversion = np.diag([1., -1., -1., 1., -1., -1., 1., 1., 1., 1.])

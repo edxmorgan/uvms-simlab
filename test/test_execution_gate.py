@@ -21,6 +21,31 @@ def test_ready_does_not_enable_output():
     assert g.ready() and not g.allows_output()
 
 
+@pytest.mark.parametrize('missing', ['imu_valid', 'pressure_valid', 'dvl_valid', 'estimator_valid'])
+def test_navigation_metadata_does_not_cancel_authorized_vehicle_commands(missing):
+    g = gate(False)
+    g.robot.navigation_feedback = dict.fromkeys(
+        ('imu_valid', 'pressure_valid', 'dvl_valid', 'estimator_valid'), True)
+    g.robot.stop_on_control_fault = Mock()
+    assert g.authorize(('vehicle',)) and g.allows_output('vehicle')
+    # Reproduce the recorded DVL transition while transport stays live.
+    g.robot.navigation_feedback[missing] = False
+    for _ in range(100):
+        assert g.allows_output('vehicle')
+    assert g.authorized
+    g.robot.stop_on_control_fault.assert_not_called()
+    g.robot.navigation_feedback[missing] = True
+    assert g.allows_output('vehicle')  # No new action needed after recovery.
+    g.stop()
+    assert not g.allows_output('vehicle')  # Explicit Stop still owns cancellation.
+
+
+def test_missing_navigation_metadata_does_not_reject_hardware_vehicle_action():
+    g = gate(False)
+    g.robot.navigation_feedback = {}
+    assert g.authorize(('vehicle',)) and g.allows_output('vehicle')
+
+
 def test_start_requires_release_ack():
     g = gate()
     assert g.authorize() and not g.allows_output()
@@ -254,64 +279,63 @@ def motion_calculation_robot():
     robot.sim_reset_hold = robot.scene_switch_hold = False
     robot._replay_is_active = lambda: False
     robot._navigation_epoch = 0
-    process, receiver = Mock(), Mock()
-    process.is_alive.return_value = True
-    receiver.poll.return_value = True
-    receiver.recv.return_value = (True, 'calculated result')
-    robot._motion_worker = (process, receiver)
+    robot.prefix = 'robot_1_'
+    robot.planning_scene_revision = lambda: 'scene'
+    robot.planning_client = Mock()
+    robot.planning_client.ready.return_value = True
+    robot.planning_client.submit_vehicle.return_value = True
     return robot
 
 
-def test_motion_result_is_applied_only_by_executor_poll():
+def test_motion_result_applies_only_from_planning_completion():
     robot = motion_calculation_robot()
     apply = Mock()
-    robot._submit_motion_calculation(abs, (-1,), apply)
+    assert robot._submit_planning_request('vehicle', {}, apply)
     apply.assert_not_called()
-    poll = robot.node.create_timer.call_args.args[1]
-    poll()
+    robot.planning_client.submit_vehicle.call_args.kwargs['on_success']('calculated result')
     apply.assert_called_once_with('calculated result')
     assert robot._motion_calculation is None
-    # Successful jobs reuse the worker; shutdown still releases it.
-    robot._motion_worker[0].terminate.assert_not_called()
-    robot._cancel_motion_calculation()
 
 
-def test_changed_navigation_epoch_discards_completed_motion_result():
+@pytest.mark.parametrize('change', ['epoch', 'scene_hold', 'scene', 'axis', 'mode'])
+def test_changed_capture_discards_completed_motion_result(change):
+    from simlab.robot import ControlMode
     robot = motion_calculation_robot()
     apply = Mock()
-    robot._submit_motion_calculation(abs, (-1,), apply)
-    robot._navigation_epoch += 1
-    robot.node.create_timer.call_args.args[1]()
+    robot._submit_planning_request('vehicle', {}, apply)
+    completed = robot.planning_client.submit_vehicle.call_args.kwargs['on_success']
+    if change == 'epoch': robot._navigation_epoch += 1
+    elif change == 'scene_hold': robot.scene_switch_hold = True
+    elif change == 'scene': robot.planning_scene_revision = lambda: 'new scene'
+    elif change == 'axis': robot.ik_tool_axis = [1., 0., 0.]
+    elif change == 'mode': robot.control_mode = ControlMode.TELEOP
+    completed('old result')
     apply.assert_not_called()
-    assert robot._motion_calculation is None and robot._motion_worker is None
+    assert robot._motion_calculation is None
 
 
-def test_scene_hold_discards_completed_motion_result():
-    robot = motion_calculation_robot()
-    apply = Mock()
-    robot._submit_motion_calculation(abs, (-1,), apply)
-    robot.scene_switch_hold = True
-    robot.node.create_timer.call_args.args[1]()
-    apply.assert_not_called()
-    assert robot._motion_worker is None
-
-
-def test_queued_old_poll_cannot_apply_or_cancel_a_new_request():
+def test_cancelled_completion_cannot_apply_or_cancel_new_request():
     robot = motion_calculation_robot()
     first, second = Mock(), Mock()
-    robot.node.create_timer.side_effect = [Mock(), Mock()]
-    robot._submit_motion_calculation(abs, (-1,), first)
-    old_poll = robot.node.create_timer.call_args.args[1]
-    # Simulate completing the first request before dispatching its queued callback.
-    robot._cancel_motion_calculation(keep_worker=True)
-    robot._submit_motion_calculation(abs, (-2,), second)
-    old_poll()
-    first.assert_not_called()
-    second.assert_not_called()
-    assert robot._motion_calculation is not None
-    robot.node.create_timer.call_args.args[1]()
-    second.assert_called_once()
+    robot._submit_planning_request('vehicle', {}, first)
+    old = robot.planning_client.submit_vehicle.call_args.kwargs
     robot._cancel_motion_calculation()
+    robot._submit_planning_request('vehicle', {}, second)
+    latest = robot.planning_client.submit_vehicle.call_args.kwargs
+    old['on_success']('stale')
+    old['on_failure']('old rejection')
+    first.assert_not_called(); second.assert_not_called()
+    assert robot._motion_calculation is not None
+    latest['on_success']('current')
+    second.assert_called_once_with('current')
+
+
+def test_unavailable_planner_does_not_dispatch_or_authorize():
+    robot = motion_calculation_robot()
+    robot.planning_client.ready.return_value = False
+    assert not robot._submit_planning_request('vehicle', {}, Mock())
+    robot.planning_client.submit_vehicle.assert_not_called()
+    assert robot._motion_calculation is None
 
 
 def test_arm_action_does_not_release_or_command_paused_vehicle():
@@ -358,6 +382,7 @@ def test_release_routes_only_simulated_components():
     g.simulated_components = frozenset({'vehicle'})
     g.startup_paused = True
     r = Robot.__new__(Robot)
+    r.node = Mock(); r.node.get_clock().now().nanoseconds = 100
     r.sim_reset_hold = False; r.execution_gate = g; r.prefix = 'robot_real_'
     r.release_sim_component_clients = {'vehicle': object()}
     r._call_uvms_service = Mock()
@@ -369,6 +394,8 @@ def test_release_routes_only_simulated_components():
     r.release_simulation(components={'vehicle'})
     assert r._call_uvms_service.call_args.kwargs['service_name'] == '/robot_real_release_sim_vehicle'
     r._call_uvms_service.call_args.kwargs['on_success']()
+    assert g.startup_paused
+    r._state_feedback_pending['success']()
     assert not g.startup_paused
 
 
@@ -403,6 +430,7 @@ def test_component_permission_masks_actual_published_commands():
     r.vehicle_effort_command_publisher = Mock()
     r.manipulator_effort_command_publisher = Mock()
     r._publish_controller_performance_metrics = Mock()
+    r._control_feedback_state = {}  # This masking-only fixture has no active reference.
     r.publish_vehicle_and_arm([10.]*6, [.1]*5)
     vehicle = r.vehicle_effort_command_publisher.publish.call_args.args[0]
     arm = r.manipulator_effort_command_publisher.publish.call_args.args[0]
@@ -419,6 +447,7 @@ def test_arm_teleop_does_not_authorize_vehicle_and_can_later_request_it():
     g.simulated_components = frozenset({'vehicle'})
     g.startup_paused = True
     r = Robot.__new__(Robot)
+    r.node = Mock(); r.node.get_clock().now().nanoseconds = 100
     r.execution_gate = g; r.sim_reset_hold = False
     r.get_state = lambda: {'status':'active'}
     r.control_mode = ControlMode.TELEOP
@@ -527,7 +556,7 @@ def test_repeated_fault_pause_is_idempotent_and_preserves_reset_hold():
     r.pause_simulation_on_fault()
     r.pause_simulation_on_fault()
     assert r._call_uvms_service.call_count == 2
-    r._reset_feedback_pending = object()
+    r._state_feedback_pending = object()
     for call in r._call_uvms_service.call_args_list:
         call.kwargs['on_success']()
     assert r.sim_reset_hold
@@ -619,7 +648,7 @@ def test_invalid_component_requests_are_passive(components):
 
 @pytest.mark.parametrize('bad_field,bad_value', [
     ('_last_state_received', None), ('_last_state_received', 0.),
-    ('_feedback_fault', True), ('_hardware_estimator_valid', False),
+    ('_feedback_fault', True),
     ('sim_reset_hold', True),
     ('_simulation_pause_pending', True)])
 def test_readiness_failures_never_release(bad_field, bad_value):
@@ -671,7 +700,7 @@ def test_controller_readiness_service_outcomes(outcome, authorized, monkeypatch)
         assert g.robot.stop_on_control_fault.call_count == int(authorized)
 
 
-@pytest.mark.parametrize('blocker', ['_release_transaction', '_simulation_pause_pending', '_reset_feedback_pending'])
+@pytest.mark.parametrize('blocker', ['_release_transaction', '_simulation_pause_pending', '_state_feedback_pending'])
 @pytest.mark.parametrize('callback', [False, True])
 def test_overlapping_transition_cannot_submit_release(blocker, callback):
     r = transition_robot(); setattr(r, blocker, object())
@@ -705,6 +734,10 @@ def test_ungated_release_completes_and_all_real_pause_is_passive():
     r.release_sim_component_clients = {'vehicle': Mock()}; r._call_uvms_service = Mock()
     success = Mock(); r.release_simulation(on_success=success)
     r._call_uvms_service.call_args.kwargs['on_success']()
+    assert r.sim_reset_hold
+    success.assert_not_called()
+    r._state_feedback_pending['success']()
+    r._state_feedback_pending = None
     assert not r.sim_reset_hold
     success.assert_called_once()
     r.simulated_components = set(); r._call_uvms_service.reset_mock()
@@ -790,11 +823,20 @@ def test_native_pause_dispatch_error_is_reported_without_escaping(monkeypatch):
     assert any('controller failed' in message for message in errors)
 
 
+@pytest.mark.parametrize('controller_name', ['PID', 'InvDyn'])
 @pytest.mark.parametrize('field', ['wrench', 'integral'])
 @pytest.mark.parametrize('corruption', ['shape', 'nonfinite'])
-def test_invalid_controller_export_cannot_commit_integral(field, corruption):
+def test_invalid_controller_export_cannot_commit_integral(field, corruption, controller_name):
     import numpy as np
-    from simlab.controllers.base import bounded_integral_control
+    from simlab.controllers.pid import LowLevelPidController
+    from simlab.controllers.invDyn import LowLevelInvDynController
+    cls = LowLevelPidController if controller_name == 'PID' else LowLevelInvDynController
+    controller = cls.__new__(cls)
+    controller.vehicle_model_params = np.zeros(27)
+    controller.kp = controller.ki = controller.kd = np.ones(6)
+    controller.vehicle_i_limit = np.ones(6)
+    controller.uv_u_min, controller.uv_u_max = -np.ones(6), np.ones(6)
+    controller.v_c = np.zeros(6)
     integral = np.ones(6) * .2; before = integral.copy()
     wrench, next_integral = np.zeros(6), np.ones(6)
     if corruption == 'shape':
@@ -806,10 +848,11 @@ def test_invalid_controller_export_cannot_commit_integral(field, corruption):
         wrench[0] = np.nan
     else:
         next_integral[0] = np.inf
-    with pytest.raises(ValueError, match='invalid wrench or integral state'):
-        bounded_integral_control(lambda *_: (wrench, next_integral), integral,
-                                 np.ones(6), np.ones(6), -np.ones(6), np.ones(6), .01)
-    np.testing.assert_array_equal(integral, before)
+    controller.vehicle_pid_i_buffer = integral
+    controller.uv_pid_controller = controller.tracking_uv_controller = lambda *_: (wrench, next_integral)
+    with pytest.raises(ValueError):
+        controller.vehicle_controller(np.zeros(12), np.zeros(6), np.zeros(6), np.zeros(6), .01)
+    np.testing.assert_array_equal(controller.vehicle_pid_i_buffer, before)
 
 
 def execution_robot(components=('vehicle', 'manipulator')):
@@ -868,24 +911,59 @@ def test_vehicle_velocity_lookup_rejects_missing_transform():
         robot._current_vehicle_velocity_world_nwu()
 
 
-def test_generated_vehicle_trajectory_activates_without_collision_admission():
+@pytest.mark.parametrize('rejection', [None, 'bounds', 'validator error'])
+def test_generated_vehicle_trajectory_is_admitted_before_authorization(rejection):
     import numpy as np
+    from pathlib import Path
     from geometry_msgs.msg import Pose
     from simlab.motion_planning.trajectory_generators.ruckig import RuckigVehicleTrajectoryGenerator
     robot, g, _ = execution_robot(())
     robot.max_traj_vel = [.3]*3
     robot.max_traj_acc = [.1]*3
     robot.max_traj_jerk = [.5]*3
+    robot._ik_resource_directory = str(Path(__file__).parents[1]/'resource')
+    robot.ik_position_tolerance = .01
+    robot.vehicle_path_yaw_mode = 'path_heading'
+    robot.ik_position_tolerance = .01
     robot.reset_vehicle_command_yaw_memory = Mock()
     robot._current_vehicle_velocity_world_nwu = lambda: np.zeros(3)
     robot._pose_from_state_in_frame = lambda _: Pose()
     previous = RuckigVehicleTrajectoryGenerator(robot.node, 3, .02, 100)
     robot.vehicle_cart_traj = previous
-    robot._submit_motion_calculation = lambda fn, args, accept: accept(fn(*args))
+    from simlab.motion_planning.trajectory_generators.vehicle_reference import calculate_vehicle_reference
+    robot._submit_planning_request = lambda kind, payload, accept: accept(calculate_vehicle_reference(**payload))
+    events = []
+    def validate(generator):
+        assert generator.reference_sampler is not None
+        assert robot.vehicle_cart_traj is previous
+        assert not g.authorized
+        events.append('validated')
+        if rejection == 'bounds':
+            bounds = generator.reference_sampler.position_bounds()
+            assert bounds[0, 1] > .5
+            raise ValueError('trajectory leaves declared bounds')
+        if rejection == 'validator error':
+            raise RuntimeError('collision-frame source unavailable')
+    robot.vehicle_reference_validator = Mock(side_effect=validate)
+    authorize = robot.authorize_motion
+    def authorize_after_validation():
+        assert events == ['validated']
+        events.append('authorized')
+        return authorize()
+    robot.authorize_motion = Mock(side_effect=authorize_after_validation)
     robot._start_vehicle_trajectory(np.zeros(3), [1., 0., 0., 0.],
                                    np.array([[0., 0., 0.], [1., 0., 0.]]))
-    assert robot.vehicle_cart_traj is not previous
-    assert g.allows_output('vehicle')
+    robot.vehicle_reference_validator.assert_called_once()
+    if rejection is None:
+        assert robot.vehicle_cart_traj is not previous
+        assert g.allows_output('vehicle')
+        assert events == ['validated', 'authorized']
+        robot.authorize_motion.assert_called_once()
+    else:
+        assert robot.vehicle_cart_traj is previous
+        assert not g.authorized
+        assert events == ['validated']
+        robot.authorize_motion.assert_not_called()
     robot.vehicle_cart_traj.close()
 
 
@@ -895,7 +973,6 @@ def handoff_robot(monkeypatch):
     import threading
     import simlab.robot as module
     robot, gate, state = execution_robot()
-    monkeypatch.setattr(module, 'reset_dynamics_observer', Mock())
     robot.controller_lock = threading.Lock()
     robot._pending_mode_toggle = False
     robot._joystick_disconnected = False
@@ -1006,3 +1083,161 @@ def test_scene_transition_preserves_existing_output_but_blocks_new_authorization
     assert g.ready()
     assert g.allows_output()
     assert not g.authorize()
+
+
+@pytest.mark.parametrize('authorized,paused,releasing,stale', [
+    (True,False,False,False), (False,False,False,False),
+    (True,True,False,False), (True,False,True,False), (True,False,False,True)])
+def test_failed_vehicle_plan_keeps_only_previously_live_hold(authorized, paused, releasing, stale):
+    from simlab.robot import Robot
+    g = gate(paused)
+    g.authorized, g.releasing = authorized, releasing
+    g.active_components = {'vehicle'}  # Arm must never gain authorization here.
+    if stale:
+        g.robot._last_state_received -= 1.
+    robot = SimpleNamespace(execution_gate=g,
+        abrupt_planner_stop=Mock(side_effect=lambda **_: g.stop()),
+        hold_current_state_with_feedback=Mock(),
+        authorize_motion=Mock(side_effect=lambda **kw: g.authorize(kw['components'])))
+    Robot.stop_vehicle_plan_with_feedback_hold(robot)
+    assert g.authorized == (authorized and not paused and not releasing and not stale)
+    assert g.active_components <= {'vehicle'}
+    robot.abrupt_planner_stop.assert_called_once_with(publish_zero=False)
+    robot.hold_current_state_with_feedback.assert_called_once()
+    g.robot.release_simulation.assert_not_called()
+
+
+@pytest.mark.parametrize('outcome', ['submit_error', 'empty_response'])
+def test_reset_transport_failure_reports_failure_without_escaping_callback(outcome):
+    from rclpy.task import Future
+    from simlab.robot import Robot, ResetSimUvms
+    robot = SimpleNamespace(node=Mock(), reset_sim_uvms_client=Mock())
+    robot.reset_sim_uvms_client.wait_for_service.return_value = True
+    response = Future()
+    robot.reset_sim_uvms_client.call_async.return_value = response
+    if outcome == 'submit_error':
+        robot.reset_sim_uvms_client.call_async.side_effect = RuntimeError('reset transport disconnected')
+    success, failure = Mock(), Mock()
+    Robot._call_reset_state_service(robot, ResetSimUvms.Request(), '/reset', 'reset',
+                                    on_success=success, on_failure=failure)
+    if outcome == 'empty_response':
+        response.set_result(None)
+    success.assert_not_called()
+    failure.assert_called_once()
+
+
+@pytest.mark.parametrize('outcome', ['submit_error', 'empty_response'])
+def test_failed_reset_transport_clears_pending_feedback_barrier(outcome):
+    from rclpy.task import Future
+    from simlab.robot import Robot, ResetSimUvms
+    robot = Robot.__new__(Robot)
+    robot.node = Mock()
+    robot.prefix = 'robot_1_'
+    robot.sim_reset_hold = False
+    robot._reset_local_command_state = Mock()
+    robot.reset_sim_uvms_client = Mock()
+    robot.reset_sim_uvms_client.wait_for_service.return_value = True
+    response = Future()
+    robot.reset_sim_uvms_client.call_async.return_value = response
+    if outcome == 'submit_error':
+        robot.reset_sim_uvms_client.call_async.side_effect = RuntimeError('reset transport disconnected')
+    request = ResetSimUvms.Request()
+    request.hold_commands = True
+    success, failure = Mock(), Mock()
+    robot.reset_simulation_with_state(request, on_success=success, on_failure=failure)
+    if outcome == 'empty_response':
+        response.set_result(None)
+    assert robot._state_feedback_pending is None
+    assert not robot.sim_reset_hold
+    success.assert_not_called()
+    failure.assert_called_once()
+
+
+def test_rejected_teleop_requires_neutral_before_retry():
+    from simlab.robot import ControlMode
+    robot, gate, _ = execution_robot(components=())
+    robot.control_mode = ControlMode.TELEOP
+    robot._control_interval = 1. / 150.
+    robot.teleop_wrench_body_6 = [0.] * 6
+    robot.teleop_arm_effort_5 = [.1] * 5
+    robot.publish_commands = Mock()
+    robot.authorize_motion = Mock(wraps=robot.authorize_motion)
+    gate.controllers_ready = False
+
+    for _ in range(5):
+        robot._control_loop_impl()
+    robot.authorize_motion.assert_called_once()
+    robot.publish_commands.assert_called_with([0.] * 6, [0.] * 5)
+    assert not gate.authorized
+
+    # Recovery cannot authorize the held input or repeat the rejected action.
+    gate.controllers_ready = True
+    gate.checked_at = time.monotonic()
+    robot._control_loop_impl()
+    robot.authorize_motion.assert_called_once()
+    assert not gate.authorized
+
+    robot.teleop_arm_effort_5 = [0.] * 5
+    robot._control_loop_impl()
+    assert not gate.authorized
+    robot.teleop_arm_effort_5 = [.1] * 5
+    robot._control_loop_impl()
+    assert robot.authorize_motion.call_count == 2
+    assert gate.authorized
+    assert gate.active_components == {'manipulator'}
+    robot.publish_commands.assert_called_with([0.] * 6, [.1] * 5)
+
+
+def test_disturbance_estimator_validity_does_not_gate_command_authorization():
+    g = gate(False)
+    g.robot._hardware_estimator_valid = False
+    assert g.ready()
+    assert g.authorize()
+    assert g.allows_output()
+
+
+def test_vehicle_only_action_does_not_require_inactive_arm_controller():
+    g = gate(False)
+    g.robot.prefix = 'robot_real_'
+    g.active_controller_names = {'vehicle_effort_controller_robot_real_'}
+    g.controllers_ready = False  # The combined UVMS is not ready.
+    assert not g.ready()
+    assert g.authorize(('vehicle',))
+    assert g.allows_output('vehicle')
+    assert not g.allows_output('manipulator')
+    assert not g.authorize(('manipulator',))
+    assert g.active_components == {'vehicle'}
+
+
+def test_unrelated_controller_failure_does_not_cancel_vehicle_joystick():
+    from concurrent.futures import Future
+    g = gate(False)
+    g.robot.prefix = 'robot_real_'
+    g.robot.stop_on_control_fault = Mock(side_effect=lambda _: g.stop())
+    assert g.authorize(('vehicle',))
+    g.query = None; g.last_status = None; g.publisher = Mock()
+    g.client = Mock(); g.client.service_is_ready.return_value = True
+    future = Future(); g.client.call_async.return_value = future
+    g.poll()
+    future.set_result(SimpleNamespace(controller=[
+        SimpleNamespace(name='vehicle_effort_controller_robot_real_', state='active'),
+        SimpleNamespace(name='manipulation_effort_controller_robot_real_', state='inactive')]))
+    assert not g.controllers_ready
+    assert g.authorized and g.allows_output('vehicle')
+    g.robot.stop_on_control_fault.assert_not_called()
+
+
+def test_requested_controller_failure_still_cancels_combined_execution():
+    from concurrent.futures import Future
+    g = gate(False)
+    g.robot.prefix = 'robot_real_'
+    g.robot.stop_on_control_fault = Mock(side_effect=lambda _: g.stop())
+    assert g.authorize(('vehicle', 'manipulator'))
+    g.query = None; g.last_status = None; g.publisher = Mock()
+    g.client = Mock(); g.client.service_is_ready.return_value = True
+    future = Future(); g.client.call_async.return_value = future
+    g.poll()
+    future.set_result(SimpleNamespace(controller=[
+        SimpleNamespace(name='vehicle_effort_controller_robot_real_', state='active')]))
+    assert not g.authorized and not g.allows_output('vehicle')
+    g.robot.stop_on_control_fault.assert_called_once_with('Command controllers became inactive')

@@ -37,7 +37,6 @@ class ControllerPerformanceMetrics:
     _current_time: float | None = field(default=None, init=False)
     _feedback_age: float = field(default=float('nan'), init=False)
     _valid_duration: float = field(default=0., init=False)
-    _distance_traveled_m: float = field(default=0., init=False)
     _energy_j: float = field(default=0., init=False)
     _energy_duration: float = field(default=0., init=False)
     _energy_distance: float = field(default=0., init=False)
@@ -85,6 +84,16 @@ class ControllerPerformanceMetrics:
             settled=False, settling_time_sec=-1., within_tolerance_duration_sec=0.,
             effort_valid=False, energy_valid=False, tool_valid=False)
         return dict(self._last_snapshot)
+
+    def invalidate(self, status, *, active=True):
+        """Revoke derived validity after a failed observation calculation.
+
+        Retain accumulated history, but break integration and settling continuity.
+        Arrival monitoring must never reuse an earlier valid/settled snapshot.
+        """
+        if not active:
+            self._was_active = False
+        return self._unavailable(bool(active), str(status))
 
     def update(self, *, current: Mapping, reference: Mapping, active: bool) -> dict:
         if not active:
@@ -224,7 +233,6 @@ class ControllerPerformanceMetrics:
         energy_valid = bool(previous and energy is not None and previous['energy'] is not None and np.all(energy >= previous['energy']))
         if previous:
             self._valid_duration += dt
-            self._distance_traveled_m += distance
             for k, value in instant.items():
                 old = previous['instant'][k]
                 if np.isfinite(value) and np.isfinite(old):

@@ -1,0 +1,10 @@
+string robot_prefix
+string scene_revision
+float64 time_limit
+string request_json
+---
+bool success
+string trajectory_json
+string message
+---
+string stage

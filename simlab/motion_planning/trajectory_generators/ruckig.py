@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 from rclpy.node import Node
-from ruckig import InputParameter, OutputParameter, Result, Ruckig, RuckigError, Trajectory
+from ruckig import InputParameter, Result, Ruckig, Synchronization, Trajectory
 from bisect import bisect_right
 
 from simlab.motion_planning.trajectory_generators.base import VehicleTrajectoryGeneratorTemplate
@@ -22,6 +23,11 @@ def encode_trajectory(trajectory):
             encoded.append(item)
         profiles.append(encoded)
     return dict(duration=trajectory.duration, ends=list(trajectory.intermediate_durations), profiles=profiles)
+
+
+def _phase_state(position, velocity, acceleration, jerk, t):
+    return (position + t*(velocity + t*(acceleration/2. + t*jerk/6.)),
+            velocity + t*(acceleration + t*jerk/2.), acceleration + t*jerk)
 
 
 def sample_trajectory(data, elapsed):
@@ -53,22 +59,67 @@ def sample_trajectory(data, elapsed):
                 t -= profile['ends'][index - 1]
             source, jerk = profile, profile['j'][index]
         position, velocity, acceleration = (source[name][index] for name in ('p', 'v', 'a'))
-        result.append((position + t*(velocity + t*(acceleration/2. + t*jerk/6.)),
-                       velocity + t*(acceleration + t*jerk/2.), acceleration + t*jerk))
+        result.append(_phase_state(position,velocity,acceleration,jerk,t))
     return tuple(map(list, zip(*result)))
 
 
+def reduce_position_path(points):
+    points = np.asarray(points, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all():
+        raise ValueError('trajectory path must contain finite XYZ positions')
+    vertices = [points[0]]
+    for point in points[1:]:
+        if np.linalg.norm(point-vertices[-1]) <= 1e-12:
+            continue
+        while len(vertices) > 1:
+            incoming, outgoing = vertices[-1]-vertices[-2], point-vertices[-1]
+            if (np.dot(incoming, outgoing) <= 0. or
+                    np.linalg.norm(np.cross(incoming, outgoing)) >
+                    1e-10*np.linalg.norm(incoming)*np.linalg.norm(outgoing)):
+                break
+            vertices.pop()
+        vertices.append(point)
+    if len(vertices) == 1:
+        vertices.append(points[-1])
+    return np.array(vertices)
+
+
 def calculate_trajectory(settings):
-    """Run only in the calculation process: waypoint solves may use the cloud."""
+    """Calculate locally; Community Ruckig's waypoint API requires its cloud.
+
+    Remove only redundant collinear samples. Reach every remaining corner
+    with zero velocity/acceleration before starting the next straight segment.
+    Phase synchronization keeps rest-to-rest XYZ segments on the planned line;
+    an initial measured velocity is retained for the first segment.
+    """
+    points = np.asarray([settings['current_position'],
+                         *settings['intermediate_positions'], settings['target_position']], dtype=float)
+    vertices = reduce_position_path(points)
+
     inp = InputParameter(3)
     for name, value in settings.items():
-        setattr(inp, name, value)
-    trajectory = Trajectory(3, len(inp.intermediate_positions))
-    otg = Ruckig(3, .01, len(inp.intermediate_positions))
-    result = otg.calculate(inp, trajectory)
-    if result not in (Result.Working, Result.Finished):
-        raise RuntimeError(f'Ruckig calculation failed: {result}')
-    return encode_trajectory(trajectory)
+        if name != 'intermediate_positions':
+            setattr(inp, name, value)
+    inp.synchronization = Synchronization.Phase
+    otg = Ruckig(3, .01)
+    combined = dict(duration=0., ends=[], profiles=[])
+    for index, target in enumerate(vertices[1:], start=1):
+        final = index == len(vertices)-1
+        inp.target_position = target.tolist()
+        inp.target_velocity = settings['target_velocity'] if final else [0.]*3
+        inp.target_acceleration = settings['target_acceleration'] if final else [0.]*3
+        trajectory = Trajectory(3)
+        result = otg.calculate(inp, trajectory)
+        if result not in (Result.Working, Result.Finished):
+            raise RuntimeError(f'Ruckig calculation failed: {result}')
+        segment = encode_trajectory(trajectory)
+        combined['ends'].extend(combined['duration']+end for end in segment['ends'])
+        combined['profiles'].extend(segment['profiles'])
+        combined['duration'] += segment['duration']
+        inp.current_position = inp.target_position
+        inp.current_velocity = inp.target_velocity
+        inp.current_acceleration = inp.target_acceleration
+    return combined
 
 
 def trajectory_speed_bound(data):
@@ -89,6 +140,26 @@ def trajectory_speed_bound(data):
     return float(np.linalg.norm(maxima))
 
 
+def trajectory_position_bounds(data):
+    """Exact axis extrema of native cubic position phases, including braking."""
+    limits = np.array([[float('inf'),float('-inf')]]*3)
+    for section in data['profiles']:
+        for axis,profile in enumerate(section):
+            values = [profile['p'][-1]]
+            for phase in (profile,profile['brake']):
+                for duration,p,v,a,j in zip(phase['t'],phase['p'],phase['v'],phase['a'],phase['j']):
+                    if duration <= 0:
+                        continue
+                    times = [0.,duration]
+                    roots = np.roots([.5*j,a,v]) if j or a else []
+                    times.extend(float(r.real) for r in roots
+                                 if abs(r.imag)<1e-10 and 0<r.real<duration)
+                    values.extend(_phase_state(p,v,a,j,t)[0] for t in times)
+            limits[axis,0] = min(limits[axis,0],min(values))
+            limits[axis,1] = max(limits[axis,1],max(values))
+    return limits
+
+
 class RuckigVehicleTrajectoryGenerator(VehicleTrajectoryGeneratorTemplate):
     registry_name = "ruckig"
 
@@ -96,17 +167,15 @@ class RuckigVehicleTrajectoryGenerator(VehicleTrajectoryGeneratorTemplate):
         if dofs != 3:
             raise ValueError("RuckigVehicleTrajectoryGenerator is intended for 3 DoF position (x, y, z)")
         self.max_waypoints = max_waypoints
-        self.control_dt = float(control_dt)
+        self.control_dt = float(control_dt)  # Construction metadata; execution time is supplied by its owner.
         self.prepared = None
+        self.reference_sampler = None
+        self.execution_start = None
         self.elapsed = 0.
         self.rclpy_node = rclpy_node
-        self.otg = Ruckig(dofs, control_dt, max_waypoints)
         self.inp = InputParameter(dofs)
-        self.out = OutputParameter(dofs, max_waypoints)
         self.active = False
-        self.yaw_finish_threshold = 0.95
         self.last_result = None
-        self.last_yaw_blend_factor = 0.0
 
     def start_from_path(
         self,
@@ -137,6 +206,8 @@ class RuckigVehicleTrajectoryGenerator(VehicleTrajectoryGeneratorTemplate):
                 raise ValueError("current_velocity must be length 3 with finite values")
 
         self.prepared = None
+        self.reference_sampler = None
+        self.execution_start = None
         self.elapsed = 0.
         self.inp.current_position = current_position.tolist()
         self.inp.current_velocity = current_velocity.tolist()
@@ -157,7 +228,6 @@ class RuckigVehicleTrajectoryGenerator(VehicleTrajectoryGeneratorTemplate):
         self.inp.max_jerk = max_jerk.tolist()
         self.active = True
         self.last_result = None
-        self.last_yaw_blend_factor = 0.0
         speed = float(np.linalg.norm(current_velocity))
         if speed > 1e-4:
             self.rclpy_node.get_logger().info(
@@ -173,79 +243,69 @@ class RuckigVehicleTrajectoryGenerator(VehicleTrajectoryGeneratorTemplate):
 
     def install_calculation(self, prepared):
         self.prepared = prepared
+        self.reference_sampler = None
+        self.execution_start = None
         self.elapsed = 0.
         self.active = True
 
+    def install_pose_calculation(self, prepared):
+        from simlab.motion_planning.trajectory_generators.vehicle_reference import VehicleReferenceTrajectory
+        self.reference_sampler = VehicleReferenceTrajectory(prepared)
+        self.execution_start = None
+        self.elapsed = 0.
+        self.active = True
+        self.last_result = None
+
+    def reference_at(self, elapsed):
+        """Read the planner-owned pose evaluator at the execution owner's time."""
+        if self.reference_sampler is None:
+            raise ValueError('Vehicle pose reference has not been compiled')
+        self.elapsed = min(max(0.,float(elapsed)),self.reference_sampler.duration)
+        reference = self.reference_sampler.sample(self.elapsed)
+        self.last_result = (Result.Finished if self.elapsed == self.reference_sampler.duration
+                            else Result.Working)
+        self.active = self.last_result != Result.Finished
+        return reference
+
     def speed_bound(self):
-        if self.prepared is not None:
-            return trajectory_speed_bound(self.prepared)
-        if self.last_result is None:
+        if self.reference_sampler is not None:
+            return self.reference_sampler.speed_bound()
+        if self.prepared is None:
             raise ValueError('speed bound requires a calculated trajectory')
-        return trajectory_speed_bound(encode_trajectory(self.out.trajectory))
+        return trajectory_speed_bound(self.prepared)
 
-    def update(self, yaw_blend_factor):
-        """Advance one control step along the current trajectory."""
-        if not self.active:
-            return None, None, None, Result.Error
-
-        if self.prepared is not None:
-            self.elapsed += self.control_dt
-            pos, vel, acc = sample_trajectory(self.prepared, self.elapsed)
-            self.last_result = (Result.Finished if self.elapsed >= self.prepared['duration'] else Result.Working)
-            self.last_yaw_blend_factor = float(yaw_blend_factor)
-            if self.last_result == Result.Finished and yaw_blend_factor >= self.yaw_finish_threshold:
-                self.active = False
-            return pos, vel, acc, self.last_result
-
-        try:
-            res = self.otg.update(self.inp, self.out)
-        except RuckigError as exc:
-            self.rclpy_node.get_logger().error(f"Ruckig update failed: {exc}")
-            self.active = False
-            self.last_result = Result.Error
-            return None, None, None, Result.Error
-
-        pos = list(self.out.new_position)
-        vel = list(self.out.new_velocity)
-        acc = list(self.out.new_acceleration)
-        self.last_result = res
-        self.last_yaw_blend_factor = float(yaw_blend_factor)
-
-        self.out.pass_to_input(self.inp)
-
-        if self.out.new_calculation:
-            self.rclpy_node.get_logger().info(
-                f"Ruckig new trajectory, calculation {self.out.calculation_duration:0.1f} us, "
-                f"duration {self.out.trajectory.duration:0.4f} s"
-            )
-
-        if res == Result.Finished and yaw_blend_factor >= self.yaw_finish_threshold:
-            self.rclpy_node.get_logger().info("Ruckig trajectory finished")
-            self.active = False
-
-        return pos, vel, acc, res
+    def position_bounds(self):
+        if self.reference_sampler is not None:
+            return self.reference_sampler.position_bounds()
+        if self.prepared is None:
+            raise ValueError('position bounds require a calculated trajectory')
+        return trajectory_position_bounds(self.prepared)
 
     def current_reference(self):
         if not self.active:
             return None
+        if self.reference_sampler is not None:
+            sample = self.reference_sampler.sample(self.elapsed)
+            rotation = Rotation.from_quat(sample.vehicle_pose[[4,5,6,3]])
+            return (sample.vehicle_pose[:3].copy(),
+                    rotation.apply(sample.body_velocity[:3]*[1.,-1.,-1.]),
+                    rotation.apply(sample.body_acceleration[:3]*[1.,-1.,-1.]))
         if self.prepared is not None:
             return tuple(np.asarray(v) for v in sample_trajectory(self.prepared, self.elapsed))
-        source = self.inp if self.last_result is None else self.out
-        prefix = 'current_' if self.last_result is None else 'new_'
-        return tuple(np.array(getattr(source, prefix + field), dtype=float)
+        return tuple(np.array(getattr(self.inp, 'current_' + field), dtype=float)
                      for field in ('position', 'velocity', 'acceleration'))
 
     def preview_position(self, t_offset):
         """Evaluate a future reference position without advancing execution."""
         if not np.isfinite(t_offset) or t_offset < 0:
             raise ValueError('preview offset must be finite and nonnegative')
+        if self.reference_sampler is not None:
+            return self.reference_sampler.sample(min(self.reference_sampler.duration,
+                self.elapsed+t_offset)).vehicle_pose[:3].copy()
         if self.prepared is not None:
             elapsed = min(self.prepared['duration'], self.elapsed + t_offset)
             return np.asarray(sample_trajectory(self.prepared, elapsed)[0])
-        if self.last_result is None:
-            raise ValueError('preview requires a calculated trajectory')
-        elapsed = min(float(self.out.trajectory.duration), float(self.out.time) + t_offset)
-        return np.asarray(self.out.trajectory.at_time(elapsed)[0])
+        raise ValueError('preview requires a calculated trajectory')
 
     def preview_samples(self, *, horizon=None, sample_dt=0.05):
         """Read the active Ruckig output; never calculate or advance execution."""
@@ -253,6 +313,16 @@ class RuckigVehicleTrajectoryGenerator(VehicleTrajectoryGeneratorTemplate):
             return []
         if not np.isfinite(sample_dt) or sample_dt <= 0:
             raise ValueError('sample period must be positive and finite')
+        if self.reference_sampler is not None:
+            remaining = max(0.,self.reference_sampler.duration-self.elapsed)
+            duration = remaining if horizon is None else min(remaining,max(0.,float(horizon)))
+            count = 1 if duration == 0 else int(np.ceil(duration/sample_dt))+1
+            if count > 20000:
+                raise ValueError('trajectory exceeds preview sample budget')
+            vertices = self.reference_sampler.times-self.elapsed
+            offsets = np.unique(np.r_[np.linspace(0.,duration,count),
+                vertices[(vertices>=0)&(vertices<=duration)]])
+            return [(float(t),self.preview_position(float(t))) for t in offsets]
         if self.prepared is not None:
             remaining = max(0., self.prepared['duration'] - self.elapsed)
             duration = remaining if horizon is None else min(remaining, max(0., float(horizon)))
@@ -260,19 +330,12 @@ class RuckigVehicleTrajectoryGenerator(VehicleTrajectoryGeneratorTemplate):
             if count > 20000:
                 raise ValueError('trajectory exceeds preview sample budget')
             return [(float(t), self.preview_position(float(t))) for t in np.linspace(0., duration, count)]
-        if self.last_result is None:
-            return []  # The original update loop has not calculated a trajectory yet.
-        elapsed = float(self.out.time)
-        remaining = max(0.0, float(self.out.trajectory.duration) - elapsed)
-        duration = remaining if horizon is None else min(remaining, max(0.0, float(horizon)))
-        count = 1 if duration == 0 else int(np.ceil(duration / sample_dt)) + 1
-        if count > 20000:
-            raise ValueError('trajectory exceeds preview sample budget')
-        return [(float(t), self.preview_position(float(t))) for t in np.linspace(0., duration, count)]
+        return []  # Calculation has not been installed yet.
 
     def close(self):
         self.active = False
-        self.out = None
         self.inp = None
-        self.otg = None
+        self.prepared = None
+        self.reference_sampler = None
+        self.execution_start = None
         self.rclpy_node = None

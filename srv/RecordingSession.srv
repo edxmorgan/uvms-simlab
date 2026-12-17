@@ -1,0 +1,23 @@
+# start/stop own a nonempty session ID; status is read-only.
+string command
+string session_id
+# Optional absolute session folder; MCAP is written to its mcap/ child.
+string session_directory
+# Optional bounded synchronization batch for append, or final records on stop.
+string record_json
+# Zero permits an unspecified clock. Otherwise start requires an exact match.
+uint8 clock_type
+bool use_sim_time
+---
+bool success
+bool recording
+string session_id
+string bag_dir
+# Changes on recorder process restart.
+string recorder_id
+uint8 clock_type
+bool use_sim_time
+int64 ros_time_ns
+int64 wall_time_ns
+int64 monotonic_time_ns
+string message

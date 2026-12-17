@@ -20,22 +20,23 @@ from ament_index_python.packages import get_package_share_directory
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from ros2_control_blue_reach_5.srv import EnvironmentScene
 from std_msgs.msg import String
-import gc
 import copy
+import subprocess
+import sys
 
-import rclpy
 from rclpy.node import Node
-from simlab.shutdown import shutdown_node, spin_until_shutdown
+from simlab.shutdown import run_node
+from simlab.process_lifecycle import ResourceLease
+from rclpy.executors import ExternalShutdownException
 from simlab.uvms_backend import UVMSBackendCore
 from visualization_msgs.msg import InteractiveMarkerControl, InteractiveMarkerFeedback
 from interactive_markers.interactive_marker_server import InteractiveMarkerServer
 from interactive_markers.menu_handler import MenuHandler
 from simlab.utils import interactive_markers as marker_util
-from geometry_msgs.msg import Pose
 import numpy as np
-from simlab.uvms_parameters import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 from simlab.utils.frames import PoseX
-from simlab.robot import Robot, ControlSpace
+from simlab.robot import Robot
 
 class SceneMenu:
     def __init__(self, node, menu, server):
@@ -85,6 +86,27 @@ class InteractiveControlsNode(Node):
     def __init__(self):
         super().__init__('uvms_interactive_controls',
                          automatically_declare_parameters_from_overrides=True)
+        self._destroyed = False
+        self.uvms_backend = None
+        self._resource_lease = None
+        try:
+            if not self.context.ok():
+                raise ExternalShutdownException()
+            # Target TF frame IDs and cloud topics are shared across robots and
+            # namespaces. One frontend owns them within each ROS domain.
+            self._resource_lease = ResourceLease(
+                f'interactive-domain-{self.context.get_domain_id()}')
+            self._initialize()
+            if not self.context.ok():
+                raise ExternalShutdownException()
+        except BaseException as error:
+            try:
+                self.destroy_node()
+            except BaseException as cleanup_error:
+                error.add_note(f'Controller initialization cleanup failed: {cleanup_error}')
+            raise
+
+    def _initialize(self):
         urdf_string = self.get_parameter('robot_description').get_parameter_value().string_value
         self.world_frame = str(self.get_parameter_or('world_frame', 'world').value)
         self.vehicle_target_frame = "vehicle_marker_frame"
@@ -93,8 +115,8 @@ class InteractiveControlsNode(Node):
 
         # Arm base pose wrt vehicle center
         self.arm_base_wrt_vehicle_center_Pose = PoseX.from_pose(
-                xyz=ReachParams.base_T0_new[0:3],
-                rot=ReachParams.base_T0_new[3:6],
+                xyz=ARM_DEFAULTS.base_T0_new[0:3],
+                rot=ARM_DEFAULTS.base_T0_new[3:6],
                 rot_rep="euler_xyz",
                 frame="NWU").get_pose_as_Pose_msg()
         
@@ -103,7 +125,7 @@ class InteractiveControlsNode(Node):
                                                               self.arm_base_wrt_vehicle_center_Pose,
                                                               self.vehicle_target_frame, self.arm_base_target_frame, 
                                                               self.world_frame,
-                                                              self.world_endeffector_target_frame, ReachParams)
+                                                              self.world_endeffector_target_frame, ARM_DEFAULTS)
         from simlab.environment_scene import attach_backend
         attach_backend(self.uvms_backend)
         # Create marker server, menu handler
@@ -121,12 +143,30 @@ class InteractiveControlsNode(Node):
         robot_select_menu_handle = self.menu_handler.insert("Robots", callback=self.noop_menu_callback)
         waypoints_parent = self.menu_handler.insert("Waypoints", callback=self.noop_menu_callback)
         path_planner_root = self.menu_handler.insert("Path Planner", callback=self.noop_menu_callback)
+        task_planner_root = self.menu_handler.insert("Task Planner", callback=self.noop_menu_callback)
+        calibration_root = self.menu_handler.insert("Model Calibration", callback=self.noop_menu_callback)
+        for subsystem in ('vehicle', 'arm', 'gripper'):
+            parent = self.menu_handler.insert(subsystem.title(), parent=calibration_root)
+            self.menu_handler.insert('Start task calibration', parent=parent,
+                callback=lambda _, name=subsystem: self.calibration_action('start', name))
+        self.menu_handler.insert('Cancel calibration', parent=calibration_root,
+            callback=lambda _: self.calibration_action('cancel'))
+        for label,action in (('Apply validated models','apply'),
+                             ('Use kinematic Kalman','kalman'),('Use calibrated EKF','ekf')):
+            self.menu_handler.insert(label,parent=calibration_root,
+                callback=lambda _,a=action:self.calibration_action(a,'all'))
+        self.menu_handler.insert('Progress and results…', parent=calibration_root,
+            callback=self.open_calibration_results)
         csv_playback_root = self.menu_handler.insert("Cmd Replay", callback=self.noop_menu_callback)
         self.dynamics_profile_root = self.menu_handler.insert("Dynamics Profile", callback=self.noop_menu_callback)
         recording_root = self.menu_handler.insert("Data Recording", callback=self.noop_menu_callback)
-        grasper_root = self.menu_handler.insert("Grasper", callback=self.noop_menu_callback)
+        from simlab.rviz_capture import RecordingMenu
+        self.recording_menu = RecordingMenu(self, self.menu_handler, self.server, recording_root,
+                                                self.uvms_backend)
         self.reset_manager_parent = self.menu_handler.insert("Reset Manager", callback=self.noop_menu_callback)
         robot_control_parent = self.menu_handler.insert("Robot Control", callback=self.noop_menu_callback)
+        grasper_root = self.menu_handler.insert(
+            "Grasper", parent=robot_control_parent, callback=self.noop_menu_callback)
         sensor_noise_root = self.menu_handler.insert("Sensor noise (sim)", parent=robot_control_parent)
         self.sensor_noise_menu_map = {
             self.menu_handler.insert(label, parent=sensor_noise_root, callback=self.set_sensor_noise): enabled
@@ -180,13 +220,13 @@ class InteractiveControlsNode(Node):
             parent=recording_root,
             callback=self.stop_mcap_recording,
         )
-        self.mcap_recording_active = False
 
         self.control_space_menu_map = {}
         self.axis_menu_map = {}
         self.grasp_menu_map = {}
         self.controller_menu_map = {}
         self.planner_menu_map = {}
+        self.task_planner_menu_map = {}
         self.csv_profile_menu_map = {}
         self.dynamics_profile_menu_map = {}
 
@@ -227,6 +267,18 @@ class InteractiveControlsNode(Node):
             )
             self.planner_menu_map[path_planner_handle] = path_planner_name
             self.menu_handler.setCheckState(path_planner_handle, MenuHandler.UNCHECKED)
+
+        for label, name in (('Endpoint IK', 'endpoint'),
+                            ('WholeBodyRRTConnect', 'WholeBodyRRTConnect')):
+            handle = self.menu_handler.insert(label, parent=task_planner_root,
+                                              callback=self.switch_task_planner_type)
+            self.task_planner_menu_map[handle] = name
+            self.menu_handler.setCheckState(handle, MenuHandler.UNCHECKED)
+
+        self.replay_recording_handle = self.menu_handler.insert(
+            "Record Replay (MCAP)", parent=csv_playback_root,
+            callback=self.toggle_replay_recording)
+        self.menu_handler.setCheckState(self.replay_recording_handle, MenuHandler.UNCHECKED)
 
         self.csv_profiles_parent = self.menu_handler.insert(
             "Profiles",
@@ -280,6 +332,8 @@ class InteractiveControlsNode(Node):
             parent=robot_control_parent,
             callback=self.noop_menu_callback,
         )
+        self.menu_handler.insert('Tune controller…', parent=controller_parent,
+                                 callback=self.open_controller_tuning)
         for controller_name in controller_names:
             controller_handle = self.menu_handler.insert(
                 f"{controller_name}",
@@ -294,6 +348,9 @@ class InteractiveControlsNode(Node):
             parent=robot_control_parent,
             callback=self.noop_menu_callback,
         )
+        self.align_vehicle_heading_handle = self.menu_handler.insert(
+            'Align heading', parent=ik_settings_parent, callback=self.toggle_ik_align_vehicle_heading)
+        self.menu_handler.setCheckState(self.align_vehicle_heading_handle, MenuHandler.UNCHECKED)
         x_axis_align_target_task_space_handle = self.menu_handler.insert(
             'x-axis align',
             parent=ik_settings_parent,
@@ -378,12 +435,27 @@ class InteractiveControlsNode(Node):
         self._apply_joint_control_mode(robot = self.uvms_backend.robot_selected)
         self._refresh_robot_menu_state(self.uvms_backend.robot_selected.k_robot)
         self.uvms_backend.on_targets_reset = self._sync_reset_target_markers
+        self._sync_reset_target_markers()
         self._sensor_noise_menu_timer = self.create_timer(0.5, self._refresh_sensor_noise_menu)
         self._refresh_vehicle_waypoint_delete_menu()
 
     def _sync_reset_target_markers(self):
-        """Commit reset targets to RViz and their cloud frames together."""
+        """Render backend-owned targets and menus without changing motion."""
         backend = self.uvms_backend
+        robot = backend.robot_selected
+        if robot is None:
+            return
+        view = (robot.k_robot, robot.control_space)
+        if getattr(self, '_backend_marker_view', None) != view:
+            if robot.task_based_controller:
+                self._apply_task_control_mode(robot, abort_motion=False)
+            else:
+                self._apply_joint_control_mode(robot, abort_motion=False)
+            self._backend_marker_view = view
+        self._refresh_robot_menu_state(robot.k_robot)
+        self._set_selected_robot_menu_state(robot, self.arm_base_task_marker.name)
+        self._set_mcap_recording_menu_state(backend.mcap_recording_active)
+        self.recording_menu.update()
         backend.target_vehicle_in_world_tf_timer_callback()
         backend.target_arm_base_tf_timer_callback()
         backend.target_endeffector_in_world_tf_timer_callback()
@@ -414,6 +486,12 @@ class InteractiveControlsNode(Node):
         self.menu_handler.reApply(self.server)
         self.server.applyChanges()
 
+    def _refresh_task_planner_menu(self):
+        selected = self.uvms_backend.task_planner_status(self.uvms_backend.robot_selected)['name']
+        for handle, name in self.task_planner_menu_map.items():
+            self.menu_handler.setCheckState(handle, MenuHandler.CHECKED
+                                           if selected == name else MenuHandler.UNCHECKED)
+
     def reset_simulation(self, feedback: InteractiveMarkerFeedback):
         if self.uvms_backend.reset_selected_simulation():
             self._refresh_vehicle_waypoint_delete_menu()
@@ -423,7 +501,7 @@ class InteractiveControlsNode(Node):
 
     def plan_execute(self, feedback: InteractiveMarkerFeedback):
         if self.uvms_backend.plan_execute_selected() and not self.uvms_backend.robot_selected.task_based_controller:
-            self.uv_marker.pose = self.uvms_backend.target_vehicle_pose
+            self.uv_marker.pose = copy.deepcopy(self.uvms_backend.target_vehicle_pose)
             self.server.setPose(self.uv_marker.name, self.uv_marker.pose)
             self.server.applyChanges()
 
@@ -457,6 +535,8 @@ class InteractiveControlsNode(Node):
 
     def _refresh_robot_menu_state(self, selected_k_robot: int) -> None:
         selected_robot = self.uvms_backend.robot_selected
+        self._refresh_task_planner_menu()
+        self._refresh_replay_recording_menu()
         for mid, control_space_name in self.control_space_menu_map.items():
             self.menu_handler.setCheckState(
                 mid,
@@ -494,6 +574,8 @@ class InteractiveControlsNode(Node):
                 MenuHandler.CHECKED if active_dynamics_profile == profile_name else MenuHandler.UNCHECKED,
             )
 
+        self.menu_handler.setCheckState(self.align_vehicle_heading_handle, MenuHandler.CHECKED
+            if selected_robot.ik_align_vehicle_heading else MenuHandler.UNCHECKED)
         for mid, axis in self.axis_menu_map.items():
             checked = (selected_robot.ik_base_align_w > 0 if axis is None
                        else np.array_equal(selected_robot.ik_tool_axis, axis))
@@ -509,13 +591,20 @@ class InteractiveControlsNode(Node):
         self.server.applyChanges()
 
     def _refresh_vehicle_waypoint_delete_menu(self) -> None:
+        mission = self.uvms_backend.selected_vehicle_waypoint_mission()
+        robot = self.uvms_backend.robot_selected
+        signature = (robot.k_robot, tuple(
+            (pose.position.x, pose.position.y, pose.position.z,
+             pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w)
+            for pose in mission.waypoints))
+        if signature == getattr(self, '_vehicle_waypoint_menu_signature', None):
+            return
+        self._vehicle_waypoint_menu_signature = signature
         for handle in self.delete_vehicle_waypoint_handles:
             self.menu_handler.setVisible(handle, False)
         self.delete_vehicle_waypoint_handles = []
         self.delete_vehicle_waypoint_menu_map = {}
 
-        mission = self.uvms_backend.selected_vehicle_waypoint_mission()
-        robot = self.uvms_backend.robot_selected
         for idx, pose in enumerate(mission.waypoints):
             handle = self.menu_handler.insert(
                 f"Waypoint {idx + 1} [{pose.position.x:.2f}, {pose.position.y:.2f}, {pose.position.z:.2f}]",
@@ -541,29 +630,22 @@ class InteractiveControlsNode(Node):
         self.server.applyChanges()
 
     def _set_mcap_recording_menu_state(self, active: bool) -> None:
-        self.mcap_recording_active = active
-        self.menu_handler.setCheckState(
-            self.start_recording_handle,
-            MenuHandler.CHECKED if active else MenuHandler.UNCHECKED,
-        )
-        self.menu_handler.setCheckState(
-            self.stop_recording_handle,
-            MenuHandler.UNCHECKED if active else MenuHandler.CHECKED,
-        )
+        self.menu_handler.setCheckState(self.start_recording_handle, MenuHandler.NO_CHECKBOX)
+        self.menu_handler.setCheckState(self.stop_recording_handle, MenuHandler.NO_CHECKBOX)
+        recording = self.uvms_backend.recording
+        self.menu_handler.setVisible(self.start_recording_handle, not active and not recording.active)
+        self.menu_handler.setVisible(self.stop_recording_handle,
+            recording.mode == 'mcap' and recording.state.value in ('recording', 'cleanup_required'))
         self.menu_handler.reApply(self.server)
         self.server.applyChanges()
 
     def start_mcap_recording(self, feedback: InteractiveMarkerFeedback):
         del feedback
-        self.uvms_backend.start_mcap_recording(
-            on_success=lambda: self._set_mcap_recording_menu_state(True)
-        )
+        self.uvms_backend.start_mcap_recording()
 
     def stop_mcap_recording(self, feedback: InteractiveMarkerFeedback):
         del feedback
-        self.uvms_backend.stop_mcap_recording(
-            on_success=lambda: self._set_mcap_recording_menu_state(False)
-        )
+        self.uvms_backend.stop_mcap_recording()
 
     # switch to robot i
     def switch_robot_in_use(self, feedback: InteractiveMarkerFeedback):
@@ -595,17 +677,6 @@ class InteractiveControlsNode(Node):
         if not ok:
             self.get_logger().warn(message)
             return
-        self._refresh_robot_menu_state(selected_robot.k_robot)
-        self._refresh_vehicle_waypoint_delete_menu()
-
-        self.get_logger().info(f"""Switched to another robot is task based 
-                               {selected_robot.task_based_controller} for robot {selected_robot.prefix}.""")
-
-        if selected_robot.control_space == ControlSpace.TASK_SPACE:
-            self._apply_task_control_mode(robot=selected_robot, abort_motion=False)
-        else:
-            self._apply_joint_control_mode(robot=selected_robot, abort_motion=False)
-            
     def _clear_markers(self) -> None:
         # erase by name, not by object
         self.server.erase(self.uv_marker.name)
@@ -634,7 +705,7 @@ class InteractiveControlsNode(Node):
         self._clear_markers()
 
         # uv marker (vehicle)
-        self.uv_marker.pose = self.uvms_backend.target_vehicle_pose
+        self.uv_marker.pose = copy.deepcopy(self.uvms_backend.target_vehicle_pose)
         self.server.insert(self.uv_marker)
         self.server.setCallback(self.uv_marker.name, self.vehicle_marker_processFeedback)
 
@@ -707,24 +778,23 @@ class InteractiveControlsNode(Node):
         self.menu_handler.apply(self.server, feedback.marker_name)
         self.server.applyChanges()
 
+    def switch_task_planner_type(self, feedback: InteractiveMarkerFeedback):
+        robot = self.uvms_backend.robot_selected
+        name = self.task_planner_menu_map.get(feedback.menu_entry_id)
+        ok, message = self.uvms_backend.set_robot_task_planner(robot, name)
+        if not ok:
+            self.get_logger().warn(message)
+            return
+        self.get_logger().info(message)
+        self._refresh_task_planner_menu()
+        self.menu_handler.reApply(self.server)
+        self.server.applyChanges()
+
     def switch_dynamics_profile(self, feedback: InteractiveMarkerFeedback):
         robot = self.uvms_backend.robot_selected
         profile_name = self.dynamics_profile_menu_map.get(feedback.menu_entry_id)
 
-        def _on_success():
-            for mid, candidate_profile in self.dynamics_profile_menu_map.items():
-                self.menu_handler.setCheckState(
-                    mid,
-                    MenuHandler.CHECKED if candidate_profile == profile_name else MenuHandler.UNCHECKED,
-                )
-            self.menu_handler.apply(self.server, feedback.marker_name)
-            self.server.applyChanges()
-
-        ok, message = self.uvms_backend.set_robot_dynamics_profile(
-            robot,
-            profile_name,
-            on_success=_on_success,
-        )
+        ok, message = self.uvms_backend.set_robot_dynamics_profile(robot, profile_name)
         if not ok:
             self.get_logger().warn(message)
 
@@ -736,6 +806,21 @@ class InteractiveControlsNode(Node):
         else:
             self.get_logger().warn(message)
 
+    def _refresh_replay_recording_menu(self):
+        enabled = self.uvms_backend.replay_recording_enabled(self.uvms_backend.robot_selected)
+        self.menu_handler.setCheckState(self.replay_recording_handle,
+            MenuHandler.CHECKED if enabled else MenuHandler.UNCHECKED)
+
+    def toggle_replay_recording(self, feedback: InteractiveMarkerFeedback):
+        robot = self.uvms_backend.robot_selected
+        enabled = self.uvms_backend.replay_recording_enabled(robot)
+        ok, message = self.uvms_backend.set_replay_recording(robot, not enabled)
+        if not ok:
+            self.get_logger().warn(message)
+        self._refresh_replay_recording_menu()
+        self.menu_handler.reApply(self.server)
+        self.server.applyChanges()
+
     def switch_csv_playback_profile(self, feedback: InteractiveMarkerFeedback):
         robot = self.uvms_backend.robot_selected
         profile_name = self.csv_profile_menu_map.get(feedback.menu_entry_id)
@@ -744,6 +829,7 @@ class InteractiveControlsNode(Node):
             self.get_logger().warn(message)
             return
 
+        self._refresh_replay_recording_menu()
         for mid, candidate_profile in self.csv_profile_menu_map.items():
             self.menu_handler.setCheckState(
                 mid,
@@ -790,16 +876,22 @@ class InteractiveControlsNode(Node):
             self.menu_handler.setCheckState(mid, 
                                             MenuHandler.CHECKED if candidate_control_space == control_space_name else MenuHandler.UNCHECKED)
 
-        self.menu_handler.apply(self.server, feedback.marker_name)
+        # The backend notification may replace the marker set during the switch.
+        self.menu_handler.reApply(self.server)
         self.server.applyChanges()
-
-        if control_space_name == ControlSpace.TASK_SPACE:
-            self._apply_task_control_mode(robot = robot)
-        elif control_space_name == ControlSpace.JOINT_SPACE:
-            self._apply_joint_control_mode(robot = robot)
 
         self.get_logger().info(message)
 
+
+    def toggle_ik_align_vehicle_heading(self, feedback: InteractiveMarkerFeedback):
+        robot = self.uvms_backend.robot_selected
+        ok, message = self.uvms_backend.set_robot_ik_align_vehicle_heading(robot, not robot.ik_align_vehicle_heading)
+        if ok:
+            self.menu_handler.setCheckState(self.align_vehicle_heading_handle, MenuHandler.CHECKED
+                if robot.ik_align_vehicle_heading else MenuHandler.UNCHECKED)
+            self.menu_handler.reApply(self.server)
+            self.server.applyChanges()
+        self.get_logger().info(message)
 
     def toggle_endeffector_axis_align(self, feedback: InteractiveMarkerFeedback):
         robot = self.uvms_backend.robot_selected
@@ -834,54 +926,30 @@ class InteractiveControlsNode(Node):
         self.menu_handler.reApply(self.server)
         self.server.applyChanges()
         self.get_logger().info(message)
-    
+
     def vehicle_marker_processFeedback(self, feedback: InteractiveMarkerFeedback):
         if feedback.event_type != InteractiveMarkerFeedback.POSE_UPDATE:
             return
-        ok, message = self.uvms_backend.set_vehicle_target(self.uvms_backend.robot_selected, feedback.pose)
+        ok, message = self.uvms_backend.set_vehicle_target(self.uvms_backend.robot_selected, feedback.pose, notify_view=False)
         if not ok:
             self.get_logger().warn(message)
+            self.server.setPose(feedback.marker_name, self.uvms_backend.target_vehicle_pose)
             return
 
         self.server.setPose(feedback.marker_name, self.uvms_backend.target_vehicle_pose)
-        self.server.applyChanges()
         self.get_logger().debug(message)
-        self.sync_endeffector_world_marker_pose(self.uvms_backend.target_arm_base_endeffector_pose, self.uvms_backend.arm_base_target_frame)
 
     def arm_base_task_marker_processFeedback(self, feedback: InteractiveMarkerFeedback):
         # Keep-alives, clicks and menu events are not new arm motion requests.
         if feedback.event_type != InteractiveMarkerFeedback.POSE_UPDATE:
             return
-        ok, message = self.uvms_backend.set_task_target_arm_base(self.uvms_backend.robot_selected, feedback.pose)
+        ok, message = self.uvms_backend.set_task_target_arm_base(self.uvms_backend.robot_selected, feedback.pose, notify_view=False)
         if ok:
-            self.sync_endeffector_world_marker_pose(self.uvms_backend.target_arm_base_endeffector_pose, self.uvms_backend.arm_base_target_frame)
             self.get_logger().debug(message)
             return
 
-        self.get_logger().debug(message)
+        self.get_logger().warn(message, throttle_duration_sec=2.)
         self.server.setPose(self.arm_base_task_marker.name, self.uvms_backend.target_arm_base_endeffector_pose)
-        self.server.applyChanges()
-
-    def sync_endeffector_world_marker_pose(self, new_pose: Pose, source_frame: str) -> bool:
-        if source_frame == self.uvms_backend.world_frame:
-            ok, message = self.uvms_backend.set_task_target_world(self.uvms_backend.robot_selected, new_pose)
-            if not ok:
-                self.get_logger().warn(message)
-            return ok
-
-        task_pose_world_new = self.uvms_backend.robot_selected.try_transform_pose(
-            new_pose,
-            target_frame=self.uvms_backend.world_frame,
-            source_frame=source_frame,
-            warn_context="set_endeffector_world_marker_pose",
-        )
-        if task_pose_world_new is None:
-            return False
-
-        ok, message = self.uvms_backend.set_task_target_world(self.uvms_backend.robot_selected, task_pose_world_new)
-        if not ok:
-            self.get_logger().warn(message)
-        return ok
 
     def world_task_marker_processFeedback(self, feedback: InteractiveMarkerFeedback):
         if (feedback.event_type != InteractiveMarkerFeedback.POSE_UPDATE
@@ -890,27 +958,78 @@ class InteractiveControlsNode(Node):
         if feedback.header.frame_id != self.uvms_backend.world_frame:
             return
         ok, message = self.uvms_backend.set_task_target_world(
-            self.uvms_backend.robot_selected, feedback.pose)
+            self.uvms_backend.robot_selected, feedback.pose, notify_view=False)
         if not ok:
             self.get_logger().warn(message)
+            self.server.setPose(feedback.marker_name, self.uvms_backend.target_world_endeffector_pose)
             return
         self.server.setPose(feedback.marker_name, self.uvms_backend.target_world_endeffector_pose)
-        self.server.applyChanges()
+
+    def calibration_action(self, action, subsystem='vehicle'):
+        try:
+            ok, message = self.uvms_backend.model_calibration.command(
+                self.uvms_backend.robot_selected, action, subsystem)
+        except Exception as error:
+            ok, message = False, str(error)
+        (self.get_logger().info if ok else self.get_logger().warning)(message)
+
+    def open_calibration_results(self, feedback):
+        process = getattr(self, '_calibration_process', None)
+        if process is not None and process.poll() is None:
+            return
+        self._calibration_process = subprocess.Popen([
+            sys.executable, '-m', 'simlab.calibration_panel', '--robot-index',
+            str(self.uvms_backend.robot_selected.k_robot)])
+
+    def open_controller_tuning(self, feedback):
+        panel = getattr(self, '_controller_tuning_process', None)
+        if panel is not None and panel.poll() is None:
+            self.get_logger().info('Controller tuning is already open; select the robot in that window.')
+            return
+        self._controller_tuning_process = subprocess.Popen([
+            sys.executable, '-m', 'simlab.controller_tuning', '--robot-index',
+            str(self.uvms_backend.robot_selected.k_robot)])
+
+    def prepare_shutdown(self, executor=None):
+        backend = getattr(self, 'uvms_backend', None)
+        recording = getattr(backend, 'recording', None)
+        if recording is not None:
+            recording.prepare_shutdown(executor=executor)
 
     def destroy_node(self):
-        if getattr(self, "uvms_backend", None) is not None:
-            self.uvms_backend.close()
-            self.uvms_backend = None
-        gc.collect()
-        return super().destroy_node()
+        if getattr(self, '_destroyed', False):
+            return
+        self._destroyed = True
+        try:
+            calibration = getattr(self, '_calibration_process', None)
+            if calibration is not None and calibration.poll() is None:
+                calibration.terminate()
+            panel = getattr(self, '_controller_tuning_process', None)
+            if panel is not None and panel.poll() is None:
+                panel.terminate()
+                try:
+                    panel.wait(timeout=1.)
+                except subprocess.TimeoutExpired:
+                    panel.kill()
+                    panel.wait(timeout=1.)
+        finally:
+            try:
+                backend, self.uvms_backend = self.uvms_backend, None
+                if backend is not None:
+                    backend.close()
+            finally:
+                try:
+                    super().destroy_node()
+                finally:
+                    lease, self._resource_lease = getattr(self, '_resource_lease', None), None
+                    if lease is not None:
+                        lease.close()
 
 def main(args=None):
-    rclpy.init(args=args)
-    node = InteractiveControlsNode()
-    try:
-        spin_until_shutdown(node)
-    finally:
-        shutdown_node(node)
+    from rclpy.executors import SingleThreadedExecutor
+    # Scene/configuration, action completions and reference commands share this
+    # executor. A control tick cannot interleave with another owner's mutation.
+    run_node(InteractiveControlsNode, args=args, executor_factory=SingleThreadedExecutor)
 
 if __name__ == '__main__':
     main()

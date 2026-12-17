@@ -5,13 +5,17 @@ import casadi as ca
 import numpy as np
 from rclpy.node import Node
 
-from simlab.controllers.base import ControllerTemplate, bounded_integral_control
-from simlab.uvms_parameters import select_robot_params
+from simlab.controllers.base import ControllerTemplate
+from simlab.controller_profiles import select_controller_defaults
 
 
 class LowLevelInvDynController(ControllerTemplate):
     name = "InvDynController"
     registry_name = "InvDyn"
+    tuning_fields = {name: {'component': 'arm' if name.startswith('arm_') else 'vehicle',
+                            'minimum': 0.0, 'shape': [5 if name.startswith('arm_') else 6]}
+                     for name in ('kp', 'ki', 'kd', 'arm_kp', 'arm_ki', 'arm_kd')}
+    integral_fields = {'ki': 'vehicle_pid_i_buffer', 'arm_ki': 'arm_pid_i_buffer'}
     attitude_error = 'so3_log_body'
     configuration_fields = ('attitude_error', 'kp', 'ki', 'kd', 'vehicle_i_limit', 'arm_kp', 'arm_ki',
                             'arm_kd', 'arm_u_min', 'arm_u_max', 'uv_u_min', 'uv_u_max',
@@ -41,21 +45,9 @@ class LowLevelInvDynController(ControllerTemplate):
         )
         self.tracking_pid_controller = ca.Function.load(tracking_pid_path)
 
-        self.arm_params, self.vehicle_params = select_robot_params(self.robot_prefix)
+        self.arm_params, self.vehicle_params = select_controller_defaults(self.robot_prefix)
         self.vehicle_pid_i_buffer = np.zeros(6, dtype=float)
         self.arm_pid_i_buffer = np.zeros(self.arm_dof + 1, dtype=float)
-        self.arm_kp = self.arm_vector(
-            list(self.arm_params.invdyn_kp) + list(self.arm_params.invdyn_grasper_kp),
-            "arm_kp",
-        )
-        self.arm_ki = self.arm_vector(
-            list(self.arm_params.invdyn_ki) + list(self.arm_params.invdyn_grasper_ki),
-            "arm_ki",
-        )
-        self.arm_kd = self.arm_vector(
-            list(self.arm_params.invdyn_kd) + list(self.arm_params.invdyn_grasper_kd),
-            "arm_kd",
-        )
         self.arm_u_max = self.arm_vector(
             list(self.arm_params.u_max) + list(self.arm_params.grasper_u_max),
             "arm_u_max",
@@ -71,10 +63,8 @@ class LowLevelInvDynController(ControllerTemplate):
         self.uv_u_max = self.vehicle_params.u_max
         self.vehicle_i_limit = self.vehicle_params.i_limit
 
-        self.kp = self.vehicle_params.invdyn_kp
-        self.ki = self.vehicle_params.invdyn_ki
-        self.kd = self.vehicle_params.invdyn_kd
         self.v_c = self.vehicle_params.v_c
+        self.initialize_tuning()
         self.node.get_logger().info(
             f"InvDyn params for {self.robot_prefix or 'default'}: "
             f"arm_profile={self.arm_params.profile_name}, "
@@ -99,6 +89,7 @@ class LowLevelInvDynController(ControllerTemplate):
         target_vel: np.ndarray,
         target_acc: np.ndarray,
         dt: float,
+        *, feedback=None,
     ) -> np.ndarray:
         state = self.vector(state, 12, "state")
         target_pos = self.vector(target_pos, 6, "target_pos")
@@ -106,16 +97,18 @@ class LowLevelInvDynController(ControllerTemplate):
         target_acc = self.vector(target_acc, 6, "target_acc")
         buf = self.vector(self.vehicle_pid_i_buffer, 6, 'vehicle integral state')
 
-        def evaluate(buffer, step):
-            return self.tracking_uv_controller(
-                self.vehicle_model_params, self.kp, self.ki, self.kd,
-                ca.DM(buffer), ca.DM(state), ca.DM(target_pos), ca.DM(target_vel),
-                ca.DM(target_acc), step, ca.DM(self.v_c))
-
-        command, integral = bounded_integral_control(
-            evaluate, buf, self.ki, self.vehicle_i_limit,
-            self.uv_u_min, self.uv_u_max, float(dt))
-        self.vehicle_pid_i_buffer = integral
+        if not np.isfinite(dt) or dt <= 0:
+            raise ValueError('controller dt must be finite and positive')
+        command, integral = self.tracking_uv_controller(
+            self.vehicle_model_params, self.kp, self.ki, self.kd,
+            ca.DM(buf), ca.DM(state), ca.DM(target_pos), ca.DM(target_vel),
+            ca.DM(target_acc), float(dt), ca.DM(self.v_c),
+            self.vehicle_i_limit, self.uv_u_min, self.uv_u_max)
+        command = self.vector(command, 6, 'vehicle wrench')
+        integral = self.vector(integral, 6, 'vehicle integral state')
+        if not np.isfinite(np.r_[command, integral]).all():
+            raise ValueError('controller returned invalid wrench or integral state')
+        self.vehicle_pid_i_buffer = integral.copy()
         return command
 
     def arm_controller(
@@ -126,6 +119,7 @@ class LowLevelInvDynController(ControllerTemplate):
         dq_ref: np.ndarray,
         ddq_ref: np.ndarray,
         dt: float,
+        *, feedback=None,
     ) -> np.ndarray:
         if not np.isfinite(dt) or dt <= 0:
             raise ValueError('inverse dynamics dt must be finite and positive')
@@ -160,4 +154,4 @@ class LowLevelInvDynController(ControllerTemplate):
         if not np.isfinite(command).all() or not np.isfinite(integral).all():
             raise ValueError('inverse dynamics returned nonfinite arm output')
         self.arm_pid_i_buffer = integral.copy()
-        return np.clip(command, self.arm_u_min, self.arm_u_max)
+        return command

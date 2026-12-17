@@ -29,7 +29,6 @@ def robot_fixture():
     state = dict(status='active', pose=robot.pose_command.copy(), body_vel=[0.]*6,
                  body_acc=[0.]*6, q=q, dq=[0.]*4, ddq=[0.]*4, sim_time=0.)
     robot.get_state = lambda: state.copy()
-    robot._reference_trajectory_direction_ned = lambda: np.zeros(3)
     robot.fk_eval = load_forward_kinematics(Path(__file__).parents[1] / 'resource')
     return robot, state
 
@@ -49,6 +48,22 @@ def test_publication_exposes_validity_and_coherent_tool_tracking():
     assert msg.valid_duration_sec == .1
     assert msg.tracking_score_rms == 0.
     np.testing.assert_array_equal(msg.arm_position_error_rad, np.zeros(4))
+
+
+def test_whole_body_metrics_share_source_tool_velocity_with_motion_display():
+    from simlab.motion_planning.kinematics.forward import (
+        load_tool_geometric_jacobian, tool_velocity_from_sample)
+    from simlab.controller_profiles import ARM_DEFAULTS
+    robot, _ = robot_fixture()
+    robot._whole_body_motion = {}
+    robot.tool_jacobian = load_tool_geometric_jacobian(Path(__file__).parents[1] / 'resource')
+    robot.body_vel_command = [-.1, .02, .03, .01, -.02, .01]
+    robot.arm.dq_command = [.1, -.2, .3, -.1]
+    robot._update_controller_performance_metrics()
+    reference = robot._metric_recording_inputs[1]
+    expected = tool_velocity_from_sample(reference, robot.tool_jacobian,
+        ARM_DEFAULTS.base_T0_new, ARM_DEFAULTS.tipOffset)
+    np.testing.assert_array_equal(reference['tool_velocity'], expected)
 
 
 def test_stale_feedback_publishes_unavailable_not_zero():

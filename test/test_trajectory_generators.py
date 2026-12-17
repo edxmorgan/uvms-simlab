@@ -20,6 +20,16 @@ def test_unknown_vehicle_trajectory_generator_reports_known_names():
         vehicle_trajectory_generator_class("does_not_exist")
 
 
+def test_plugins_must_install_and_read_the_common_pose_timeline():
+    # Implementing the old callback-count update API cannot make a plugin
+    # eligible for the execution owner's pose/twist/acceleration contract.
+    methods = {name: (lambda self, *args, **kwargs: None) for name in (
+        'current_reference', 'preview_position', 'speed_bound', 'start_from_path', 'close', 'update')}
+    legacy = type('OldStepDrivenPlugin', (VehicleTrajectoryGeneratorTemplate,), methods)
+    with pytest.raises(TypeError, match='install_pose_calculation.*reference_at'):
+        legacy()
+
+
 @pytest.mark.parametrize('velocity', ([.3, .4, 0.], [-.2, 0., 0.]))
 def test_ruckig_replan_preserves_measured_velocity(velocity):
     from unittest.mock import Mock
@@ -79,9 +89,82 @@ def test_prepared_generator_preview_does_not_advance_execution():
     Ruckig(3, .01).calculate(inp, trajectory)
     generator = RuckigVehicleTrajectoryGenerator(Mock(), 3, .01, 100)
     generator.install_calculation(encode_trajectory(trajectory))
-    first = generator.update(0.)
-    np.testing.assert_allclose(first[:3], trajectory.at_time(.01), atol=1e-12)
+    # Pure preview tests supply an explicit captured execution time. Reading
+    # coefficients never owns a fixed-step clock or performs calculation.
+    generator.elapsed = .01
     for elapsed, position in generator.preview_samples(horizon=.5):
         np.testing.assert_allclose(position, trajectory.at_time(.01 + elapsed)[0], atol=1e-12)
     assert generator.elapsed == .01
     np.testing.assert_allclose(generator.current_reference(), trajectory.at_time(.01), atol=1e-12)
+
+
+def test_resampled_15_waypoint_path_is_calculated_locally_under_one_second(monkeypatch):
+    import time
+    from unittest.mock import Mock
+    import simlab.motion_planning.trajectory_generators.ruckig as module
+    native = module.Ruckig
+    calls = []
+    class LocalOnly:
+        def __init__(self, dofs, dt):
+            self.otg = native(dofs, dt)
+        def calculate(self, inp, trajectory):
+            assert not inp.intermediate_positions  # Any waypoint would invoke the cloud.
+            calls.append(inp.target_position)
+            return self.otg.calculate(inp, trajectory)
+    monkeypatch.setattr(module, 'Ruckig', LocalOnly)
+    start = np.array([-2.4516342946321807, -.4820780440595218, 0.])
+    goal = np.array([5.960464477539063e-8, 0., -.9738054275512695])
+    generator = RuckigVehicleTrajectoryGenerator(Mock(), 3, .01, 100)
+    generator.start_from_path(start, np.linspace(start, goal, 15), [.15,.15,.1], [.2]*3, [.5]*3)
+    before = time.monotonic()
+    result = module.calculate_trajectory(generator.calculation_request())
+    assert time.monotonic()-before < 1.
+    assert len(calls) == len(result['profiles']) == 1
+    np.testing.assert_allclose(module.sample_trajectory(result, result['duration'])[0], goal, atol=1e-12)
+    generator.install_calculation(module.calculate_trajectory(generator.calculation_request()))
+    generator.elapsed = .01
+    assert len(calls) == 2
+    assert np.linalg.norm(generator.current_reference()[0]-start) > 0.
+
+
+@pytest.mark.parametrize('points', [
+    [[0.,0.,-1.], [.4,0.,-1.], [.4,.4,-1.], [.6,.4,-1.]],
+    [[0.,0.,-1.], [.4,0.,-1.], [0.,0.,-1.]],
+    [[0.,0.,-1.], [.4,.2,-1.1], [.3,.7,-1.4]],
+])
+def test_local_corner_segments_follow_path_with_continuous_velocity_and_acceleration(points):
+    from unittest.mock import Mock
+    from simlab.motion_planning.trajectory_generators.ruckig import calculate_trajectory, sample_trajectory
+    g = RuckigVehicleTrajectoryGenerator(Mock(),3,.01,100)
+    g.start_from_path(points[0], points, [.15]*3, [.2]*3, [.5]*3)
+    data = calculate_trajectory(g.calculation_request())
+    assert len(data['profiles']) == len(points)-1
+    elapsed = 0.
+    for index,end in enumerate(data['ends']):
+        position, velocity, acceleration = sample_trajectory(data,end)
+        np.testing.assert_allclose(position,points[index+1],atol=1e-12)
+        np.testing.assert_allclose(velocity,[0.]*3,atol=1e-12)
+        np.testing.assert_allclose(acceleration,[0.]*3,atol=1e-12)
+        origin,delta = np.array(points[index]), np.subtract(points[index+1],points[index])
+        for t in np.linspace(elapsed,end,101):
+            p,v,a = map(np.asarray,sample_trajectory(data,t))
+            np.testing.assert_allclose(np.cross(p-origin,delta),0.,atol=1e-12)
+            assert np.all(np.abs(v) <= .15+1e-12)
+            assert np.all(np.abs(a) <= .2+1e-12)
+        left = sample_trajectory(data,max(0.,end-1e-8))
+        right = sample_trajectory(data,min(data['duration'],end+1e-8))
+        np.testing.assert_allclose(left,right,atol=1e-7)
+        elapsed = end
+
+
+def test_local_calculation_retains_initial_velocity_and_braking():
+    from unittest.mock import Mock
+    from simlab.motion_planning.trajectory_generators.ruckig import calculate_trajectory, sample_trajectory
+    g=RuckigVehicleTrajectoryGenerator(Mock(),3,.01,100)
+    velocity=[-.2,.1,0.]
+    g.start_from_path([0.,0.,-1.],[[0.,0.,-1.],[.4,0.,-1.],[.4,.4,-1.]],
+                      [.15]*3,[.2]*3,[.5]*3,current_velocity=velocity)
+    data=calculate_trajectory(g.calculation_request())
+    np.testing.assert_allclose(sample_trajectory(data,0.),([0.,0.,-1.],velocity,[0.]*3),atol=1e-12)
+    np.testing.assert_allclose(sample_trajectory(data,data['duration']),
+                               ([.4,.4,-1.],[0.]*3,[0.]*3),atol=1e-12)

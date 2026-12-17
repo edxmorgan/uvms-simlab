@@ -20,31 +20,7 @@ from rcl_interfaces.srv import SetParametersAtomically
 from rcl_interfaces.msg import SetParametersResult
 from simlab.disturbance_waveforms import parse_args, display_channels
 from simlab.disturbances import waveform_class
-
-def estimate_status(data, index, key, age):
-    if not math.isfinite(age) or age < 0. or age >= .5:
-        return math.nan, 'estimate stale/unavailable'
-    if data.get('estimator_valid') != 1.:
-        return math.nan, 'estimate invalid'
-    if index >= 6:
-        axis = key[-1]
-        if data.get('estimator_joint_locked.'+axis) == 1.:
-            return math.nan, 'joint locked / unobservable'
-        if data.get('estimator_joint_at_limit.'+axis) == 1.:
-            return math.nan, 'joint at stop / unobservable'
-        if data.get('estimator_disturbance_observable.'+axis) != 1.:
-            return math.nan, 'disturbance unobservable'
-    value = data.get('estimated_disturbance.'+key, math.nan)
-    return value, 'estimate valid' if math.isfinite(value) else 'estimate unavailable'
-
-
-def estimate_sigma(data, key, estimate):
-    """Published marginal EKF uncertainty; never invent missing/invalid variance."""
-    variance = data.get('estimated_disturbance.variance.'+key, math.nan)
-    if not math.isfinite(estimate) or not math.isfinite(variance) or variance < 0.:
-        return math.nan
-    return math.sqrt(variance)
-
+from simlab.disturbance_feedback import disturbance_state, disturbance_component
 
 def uncertainty_polygons(times, estimates, sigmas):
     """Separate finite runs so unavailable covariance leaves gaps in the band."""
@@ -270,6 +246,9 @@ def main(argv=None):
         joint_msg, received = latest.get('joints', (None, -math.inf))
         fields = {} if joint_msg is None else {
             n:dict(zip(v.interface_names,v.values)) for n,v in zip(joint_msg.joint_names,joint_msg.interface_values)}
+        estimates = {part: disturbance_state(fields.get(a.robot_prefix+suffix, {}),
+                     joint_msg.header.stamp, arm=part == 'arm')
+                     for part, suffix in (('vehicle', 'IOs'), ('arm', '_arm_IOs'))} if joint_msg is not None else {}
         rows = []
         for c in display_channels(a):
             if a.space == 'task':
@@ -297,8 +276,9 @@ def main(argv=None):
                         label += '; no redundancy'
                 rows.append((c.dof, elapsed, applied, estimate, sigma, label))
                 continue
-            data = fields.get(a.robot_prefix+('IOs' if c.index<6 else '_arm_IOs'),{})
-            estimate, label = estimate_status(data, c.index, c.key, now-received)
+            estimate, sigma, label = disturbance_component(
+                estimates.get('vehicle' if c.index < 6 else 'arm'),
+                c.index if c.index < 6 else c.index-6, age=now-received)
             state, receipt = latest.get('vehicle' if c.index<6 else 'arm', (None,-math.inf))
             applied = math.nan
             if state is not None and now-receipt < .5:
@@ -310,7 +290,6 @@ def main(argv=None):
             if not status_fresh:
                 applied = estimate = math.nan
                 label = 'run status stale/unavailable'
-            sigma = estimate_sigma(data, c.key, estimate)
             if math.isfinite(estimate) and not math.isfinite(sigma):
                 label += ' | uncertainty unavailable'
             rows.append((c.dof,elapsed,applied,estimate,sigma,status.state+' | '+label))

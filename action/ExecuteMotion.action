@@ -1,0 +1,12 @@
+# Execute the robot's targets or stored vehicle waypoint mission through the backend.
+int32 robot_index
+string command "plan_execute"
+float64 timeout_sec 120.0
+---
+bool success
+string message
+---
+string stage
+float64 position_error_m
+float64 orientation_error_rad
+float64 elapsed_sec

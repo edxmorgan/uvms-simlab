@@ -1,6 +1,5 @@
 """Waveform and whole-body routing contract for the disturbance injection node."""
 import math
-from pathlib import Path
 
 import pytest
 
@@ -46,12 +45,6 @@ def test_invalid_configuration_rejected_before_ros(argv):
     assert error.value.code == 2
 
 
-def test_backend_does_not_forward_injection():
-    source = (Path(__file__).parents[1]/'simlab'/'uvms_backend.py').read_text()
-    assert '/disturbance_injection/wholebody' not in source
-    assert '_setup_demo_wrench' not in source
-
-
 @pytest.mark.parametrize('changes', [
     {'dofs': []}, {'dofs': ['not_a_dof']}, {'waveforms': ['not_a_waveform']},
     {'amplitudes': [float('nan')]}, {'phases_deg': []}, {'delays_s': [-1.]},
@@ -83,9 +76,8 @@ def test_cli_and_action_use_identical_waveform_validation():
 
 @pytest.mark.parametrize('age', [float('nan'), float('inf'), -.1, .5])
 def test_invalid_receipt_age_never_marks_estimate_valid(age):
-    from simlab.disturbance_plot import estimate_status
-    value, status = estimate_status(
-        {'estimator_valid': 1., 'estimated_disturbance.force.x': 2.}, 0, 'force.x', age)
+    from simlab.disturbance_feedback import disturbance_component
+    value, _, status = disturbance_component(None, 0, age=age)
     assert math.isnan(value)
     assert status == 'estimate stale/unavailable'
 
@@ -133,15 +125,28 @@ def test_gaussian_action_preserves_seed_and_matches_cli():
         load_vector(cli.channels, .123, cli.frequency, 30., seed=cli.seed)
 
 
-@pytest.mark.parametrize('key', ['force.x', 'torque.z', 'torque.d'])
-def test_uncertainty_uses_published_variance(key):
-    from simlab.disturbance_plot import estimate_sigma
-    assert estimate_sigma({'estimated_disturbance.variance.'+key: .25}, key, 1.) == .5
-    assert estimate_sigma({'estimated_disturbance.variance.'+key: 0.}, key, 1.) == 0.
-    for variance in [-1., math.nan, math.inf]:
-        assert math.isnan(estimate_sigma({'estimated_disturbance.variance.'+key: variance}, key, 1.))
-    assert math.isnan(estimate_sigma({}, key, 1.))
-    assert math.isnan(estimate_sigma({'estimated_disturbance.variance.'+key: .25}, key, math.nan))
+@pytest.mark.parametrize('arm,index', [(False, 0), (False, 5), (True, 1)])
+def test_uncertainty_uses_shared_full_covariance(arm, index):
+    from builtin_interfaces.msg import Time
+    from simlab.disturbance_feedback import disturbance_state, disturbance_component, ARM_COMPONENTS, VEHICLE_COMPONENTS
+    components = ARM_COMPONENTS if arm else VEHICLE_COMPONENTS
+    row = {'estimator_valid': 1.}
+    row.update({'estimated_disturbance.'+k: 1. for k in components})
+    for a in 'edcb':
+        row['estimator_disturbance_observable.'+a] = 1.
+        row['estimator_joint_locked.'+a] = row['estimator_joint_at_limit.'+a] = 0.
+    for variance in [.25, 0., -1., math.nan, math.inf]:
+        row.update({f'estimated_disturbance.covariance.{i}.{j}': variance if i == j else 0.
+                    for i in range(len(components)) for j in range(len(components))})
+        snapshot = disturbance_state(row, Time(), arm=arm)
+        _, sigma, _ = disturbance_component(snapshot, index)
+        if variance >= 0. and math.isfinite(variance):
+            assert sigma == math.sqrt(variance)
+        else:
+            assert math.isnan(sigma)
+    # A standalone variance export cannot silently replace a missing covariance.
+    row = {'estimator_valid': 1., 'estimated_disturbance.variance.'+components[index]: .25}
+    assert math.isnan(disturbance_component(disturbance_state(row, Time(), arm=arm), index)[1])
 
 
 def test_uncertainty_band_preserves_missing_data_gaps():

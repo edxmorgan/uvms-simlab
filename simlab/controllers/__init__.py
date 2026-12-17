@@ -4,20 +4,7 @@ from simlab.controllers.invDyn import LowLevelInvDynController
 from simlab.controllers.pid import LowLevelPidController
 from simlab.controllers.sliding_mode import SlidingModeController
 
-try:
-    from simlab.controllers.oges import NAMOR_IMPORT_ERROR, OgesModelbasedController
-except ImportError:
-    NAMOR_IMPORT_ERROR = True
-    OgesModelbasedController = None
-
-try:
-    from simlab.controllers.dr_oges import (
-        NAMOR_DR_IMPORT_ERROR,
-        DistributionallyRobustOgesController,
-    )
-except ImportError:
-    NAMOR_DR_IMPORT_ERROR = True
-    DistributionallyRobustOgesController = None
+from simlab.controllers.oges_common import NAMOR_IMPORT_ERROR
 
 DEFAULT_CONTROLLER_CLASSES = [
     LowLevelPidController,
@@ -26,15 +13,14 @@ DEFAULT_CONTROLLER_CLASSES = [
     CmdReplayController,
 ]
 
-if OgesModelbasedController is not None and NAMOR_IMPORT_ERROR is None:
-    DEFAULT_CONTROLLER_CLASSES.append(OgesModelbasedController)
-if (
-    DistributionallyRobustOgesController is not None
-    and NAMOR_IMPORT_ERROR is None
-    and NAMOR_DR_IMPORT_ERROR is None
-):
-    DEFAULT_CONTROLLER_CLASSES.append(DistributionallyRobustOgesController)
-
+if NAMOR_IMPORT_ERROR is None:
+    from simlab.controllers.oges_combined import (
+        OgesCombinedController, OgesCombinedMeanController,
+        OgesCombinedIpoptController, OgesCombinedMeanIpoptController,
+        OgesCombinedAwareController, OgesCombinedAwareIpoptController)
+    DEFAULT_CONTROLLER_CLASSES.extend([OgesCombinedController, OgesCombinedMeanController])
+    DEFAULT_CONTROLLER_CLASSES.extend([OgesCombinedIpoptController, OgesCombinedMeanIpoptController])
+    DEFAULT_CONTROLLER_CLASSES.extend([OgesCombinedAwareController, OgesCombinedAwareIpoptController])
 __all__ = [
     "CmdReplayController",
     "ControllerTemplate",
@@ -44,11 +30,7 @@ __all__ = [
     "SlidingModeController",
 ]
 
-if OgesModelbasedController is not None and NAMOR_IMPORT_ERROR is None:
-    __all__.append("OgesModelbasedController")
-if (
-    DistributionallyRobustOgesController is not None
-    and NAMOR_IMPORT_ERROR is None
-    and NAMOR_DR_IMPORT_ERROR is None
-):
-    __all__.append("DistributionallyRobustOgesController")
+if NAMOR_IMPORT_ERROR is None:
+    __all__.extend(["OgesCombinedController", "OgesCombinedMeanController"])
+    __all__.extend(["OgesCombinedIpoptController", "OgesCombinedMeanIpoptController"])
+    __all__.extend(["OgesCombinedAwareController", "OgesCombinedAwareIpoptController"])

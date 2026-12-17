@@ -14,7 +14,7 @@ from simlab.dynamics_profiles import load_robot_dynamics_profile
 def controller(monkeypatch):
     monkeypatch.setattr('ament_index_python.get_package_share_directory',
                         lambda _: str(Path(__file__).parents[1]/'resource'))
-    return SlidingModeController(Mock(),4,'robot_1_')
+    return SlidingModeController(Mock(get_parameter=lambda _: SimpleNamespace(value='')),4,'robot_1_')
 
 
 def test_public_registry_and_output_contract(controller):
@@ -52,7 +52,6 @@ def test_model_profile_and_export_inputs(controller,monkeypatch):
 @pytest.mark.parametrize("source,destination", [("PID", "SMC"), ("SMC", "PID")])
 def test_smc_switch_preserves_active_plan(controller, monkeypatch, source, destination):
     from simlab.robot import Robot, ControlMode
-    monkeypatch.setattr('simlab.robot.reset_dynamics_observer', lambda _: None)
     class Peer:
         def __init__(self): self.reset_controller_state = Mock()
         def arm_controller(self, *args): pass
@@ -62,7 +61,6 @@ def test_smc_switch_preserves_active_plan(controller, monkeypatch, source, desti
     specs = {}
     for name, c in controllers.items():
         spec = SimpleNamespace(vehicle_fn=c.vehicle_controller, arm_fn=c.arm_controller)
-        spec.resolve = lambda spec=spec: spec
         specs[name] = spec
     r = SimpleNamespace(controller_name=source,
         reset_vehicle_command_yaw_memory=lambda: None, control_mode=ControlMode.PLANNER,
@@ -91,7 +89,7 @@ def test_smc_switch_preserves_active_plan(controller, monkeypatch, source, desti
 def test_smc_selection_preserves_waypoint_mission(source, destination):
     from simlab.uvms_backend import UVMSBackendCore
     mission = Mock()
-    backend = SimpleNamespace(vehicle_waypoint_missions={0: mission})
+    backend = SimpleNamespace(vehicle_waypoint_missions={0: mission}, _notify_state_changed=Mock())
     robot = SimpleNamespace(controller_name=source, prefix='robot_1_', k_robot=0,
         list_controllers=lambda: ['SMC', 'PID'], set_controller=Mock(return_value=True))
     assert UVMSBackendCore.set_robot_controller(backend, robot, destination)[0]
@@ -99,12 +97,13 @@ def test_smc_selection_preserves_waypoint_mission(source, destination):
     mission.stop.assert_not_called()
 
 
-def test_gain_configuration_is_atomic_and_held_only(controller):
+def test_gain_configuration_is_atomic_during_execution(controller):
     from simlab.controller_configuration import controller_configuration
     import json
     replay=SimpleNamespace(playback_status=lambda:'stopped')
     robot=SimpleNamespace(controller_instance=lambda name:replay if name=='CmdReplay' else controller,
-        _controller_is_replay=lambda c:False,prefix='robot_1_',status='active',sim_reset_hold=True)
+        _controller_is_replay=lambda c:False,prefix='robot_1_',status='active',sim_reset_hold=True,
+        execution_gate=SimpleNamespace(authorized=True, releasing=False))
     original=controller.arm_surface.copy()
     request=SimpleNamespace(controller_name='SMC',operation='set_gains',gains_json=json.dumps(
         {'arm_surface':(original*1.1).tolist(),'arm_boundary':[0]*5}))
@@ -112,8 +111,6 @@ def test_gain_configuration_is_atomic_and_held_only(controller):
     np.testing.assert_array_equal(controller.arm_surface,original)
     request.gains_json=json.dumps({'arm_surface':(original*1.1).tolist()})
     robot.sim_reset_hold=False
-    with pytest.raises(ValueError,match='inactive or held'):controller_configuration(robot,request)
-    robot.sim_reset_hold=True
     result=json.loads(controller_configuration(robot,request))
     np.testing.assert_allclose(result['parameters']['arm_surface'],original*1.1)
     request.gains_json=json.dumps({'arm_u_max':[100]*5})
@@ -138,7 +135,6 @@ def test_pid_uses_same_vehicle_limits(controller):
 
 def test_switch_between_existing_controllers_resets_destination_memory(monkeypatch):
     from simlab.robot import Robot,ControlMode
-    monkeypatch.setattr('simlab.robot.reset_dynamics_observer',lambda _:None)
     class Controller:
         def __init__(self):self.reset_controller_state=Mock()
         def arm_controller(self,*args):pass
@@ -147,7 +143,6 @@ def test_switch_between_existing_controllers_resets_destination_memory(monkeypat
     specs={}
     for name,c in controllers.items():
         spec=SimpleNamespace(arm_fn=c.arm_controller,vehicle_fn=c.vehicle_controller)
-        spec.resolve=lambda spec=spec:spec
         specs[name]=spec
     r=SimpleNamespace(controller_name='PID',control_mode=ControlMode.PLANNER,
         reset_vehicle_command_yaw_memory=lambda:None,_controllers=specs,
@@ -160,17 +155,13 @@ def test_switch_between_existing_controllers_resets_destination_memory(monkeypat
     Robot.set_controller(r,'PID');controllers['PID'].reset_controller_state.assert_called_once()
 
 
-@pytest.mark.parametrize('error', [ValueError('SMC currently has simulation gains only'),
-                                  RuntimeError('invalid export'), OSError('missing export')])
-def test_failed_lazy_controller_selection_preserves_active_motion(error):
-    from simlab.robot import Robot, ControllerSpec, ControlMode
+def test_unavailable_controller_selection_preserves_active_motion():
+    from simlab.robot import Robot, ControlMode
     from simlab.uvms_backend import UVMSBackendCore
     from types import SimpleNamespace
     from unittest.mock import Mock
-    factory = Mock(side_effect=error)
-    spec = ControllerSpec('SMC', None, None, factory=factory)
     arm, vehicle = Mock(), Mock()
-    r = SimpleNamespace(_controllers={'SMC': spec}, controller_name='PID',
+    r = SimpleNamespace(_controllers={}, controller_name='PID',
         arm_controller_fn=arm, vehicle_controller_fn=vehicle, node=Mock(),
         control_mode=ControlMode.REPLAY_SETTLE, _hold_after_arm_replay=True,
         reset_vehicle_command_yaw_memory=Mock(), cancel_replay_settle=Mock(),
@@ -178,7 +169,7 @@ def test_failed_lazy_controller_selection_preserves_active_motion(error):
         list_controllers=lambda: ['SMC'])
     r.set_controller = lambda name: Robot.set_controller(r, name)
     ok, message = UVMSBackendCore.set_robot_controller(None, r, 'SMC')
-    assert not ok and str(error) in message
+    assert not ok and "unknown controller 'SMC'" in message
     assert r.controller_name == 'PID'
     assert r.arm_controller_fn is arm and r.vehicle_controller_fn is vehicle
     assert r.control_mode is ControlMode.REPLAY_SETTLE
@@ -186,7 +177,6 @@ def test_failed_lazy_controller_selection_preserves_active_motion(error):
     r.reset_vehicle_command_yaw_memory.assert_not_called()
     r.cancel_replay_settle.assert_not_called()
     r.active_controller_instance.assert_not_called()
-    assert spec.factory is factory and spec.arm_fn is None
 
 
 def test_controller_runtime_exception_stops_instead_of_escaping_executor(monkeypatch):
@@ -213,13 +203,16 @@ def test_command_boundary_rejects_nonfinite_and_preserves_finite_commands():
 
 
 def test_hardware_smc_uses_real_profile_and_preserves_simulation_defaults(monkeypatch):
-    from simlab.uvms_parameters_real import ReachParams as Real
-    from simlab.uvms_parameters_sim import ReachParams as Sim
+    from simlab.controller_profiles import select_controller_defaults, controller_defaults
+    Real, _ = select_controller_defaults('real')
+    Sim, _ = select_controller_defaults('sim')
+    Real.smc_surface = np.array(controller_defaults('SMC','real')['arm_surface'])
+    Sim.smc_surface = np.array(controller_defaults('SMC','sim')['arm_surface'])
     monkeypatch.setattr('ament_index_python.get_package_share_directory',
                         lambda _: str(Path(__file__).parents[1]/'resource'))
     before=Sim.smc_surface.copy()
     real_before=Real.smc_surface.copy()
-    hardware=SlidingModeController(Mock(),4,'robot_real_')
+    hardware=SlidingModeController(Mock(get_parameter=lambda _: SimpleNamespace(value='')),4,'robot_real_')
     np.testing.assert_array_equal(hardware.arm_surface,Real.smc_surface)
     np.testing.assert_array_equal(hardware.arm_u_max[:4],Real.u_max)
     np.testing.assert_array_equal(hardware.arm_model_params,np.asarray(Real.sim_p).reshape(-1))
@@ -232,7 +225,7 @@ def test_hardware_smc_uses_real_profile_and_preserves_simulation_defaults(monkey
 def test_hardware_smc_finite_bounded_outputs_across_joint_ranges(monkeypatch):
     monkeypatch.setattr('ament_index_python.get_package_share_directory',
                         lambda _: str(Path(__file__).parents[1]/'resource'))
-    controller=SlidingModeController(Mock(),4,'robot_real_')
+    controller=SlidingModeController(Mock(get_parameter=lambda _: SimpleNamespace(value='')),4,'robot_real_')
     rng=np.random.default_rng(20261112)
     for _ in range(300):
         q=np.r_[rng.uniform([1.,.01,.01,.01],[5.5,3.4,3.4,5.7]),.005]
@@ -245,18 +238,42 @@ def test_hardware_smc_finite_bounded_outputs_across_joint_ranges(monkeypatch):
         controller.arm_controller(q,np.full(5,np.nan),target,np.zeros(5),np.zeros(5),.005)
 
 
-def test_arm_adapter_enforces_limits_even_if_export_returns_unbounded_output(controller):
-    controller.arm_function=Mock(return_value=[np.full(5,1e6)])
-    result=controller.arm_controller(np.zeros(5),np.zeros(5),np.zeros(5),np.zeros(5),np.zeros(5),.005)
-    np.testing.assert_array_equal(result,controller.arm_u_max)
+@pytest.mark.parametrize('part', ['arm', 'vehicle'])
+def test_source_export_owns_limits_and_adapter_returns_its_command(controller, part):
+    if part == 'arm':
+        controller.arm_u_min = np.full(5, -.01)
+        controller.arm_u_max = np.full(5, .02)
+        controller.arm_function = Mock(wraps=controller.arm_function)
+        result = controller.arm_controller(np.zeros(5), np.zeros(5), np.ones(5)*10,
+                                           np.zeros(5), np.zeros(5), .005)
+        function = controller.arm_function
+        lower, upper = controller.arm_u_min, controller.arm_u_max
+        args = function.call_args.args
+        np.testing.assert_array_equal(args[9], lower)
+        np.testing.assert_array_equal(args[10], upper)
+    else:
+        controller.uv_u_min = np.full(6, -.01)
+        controller.uv_u_max = np.full(6, .02)
+        controller.vehicle_function = Mock(wraps=controller.vehicle_function)
+        result = controller.vehicle_controller(np.zeros(12), np.ones(6),
+                                               np.zeros(6), np.zeros(6), .005)
+        function = controller.vehicle_function
+        lower, upper = controller.uv_u_min, controller.uv_u_max
+        args = function.call_args.args
+        np.testing.assert_array_equal(args[-2], lower)
+        np.testing.assert_array_equal(args[-1], upper)
+    exported = np.asarray(function._mock_wraps(*args)[0]).ravel()
+    np.testing.assert_array_equal(result, exported)
+    assert np.all(exported >= lower) and np.all(exported <= upper)
+    assert np.any((exported == lower) | (exported == upper))
 
 
 
 def test_hardware_gripper_smc_reduces_noise_without_changing_arm(monkeypatch):
     root = Path(__file__).parents[1] / 'resource'
     monkeypatch.setattr('ament_index_python.get_package_share_directory', lambda _: str(root))
-    tuned = SlidingModeController(Mock(), 4, 'robot_real_')
-    old = SlidingModeController(Mock(), 4, 'robot_real_')
+    tuned = SlidingModeController(Mock(get_parameter=lambda _: SimpleNamespace(value='')), 4, 'robot_real_')
+    old = SlidingModeController(Mock(get_parameter=lambda _: SimpleNamespace(value='')), 4, 'robot_real_')
     old.arm_damping[4] = 4.
     old.arm_switching[4] = .005
     old.arm_boundary[4] = .002

@@ -1,175 +1,136 @@
-from types import SimpleNamespace
-import io
+"""Optional replay recording shares the MCAP owner and never writes sidecars."""
 import json
-import csv
-import pytest
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 from simlab.robot import Robot
 
 
-class _Logger:
-    def warn(self, *_args, **_kwargs):
-        pass
-
-    def info(self, *_args, **_kwargs):
-        pass
-
-
-class _ClockTime:
-    nanoseconds = 1234567890
-
-
-class _Clock:
-    def now(self):
-        return _ClockTime()
-
-
-class _Node:
-    def get_logger(self):
-        return _Logger()
-
-    def get_clock(self):
-        return _Clock()
-
-
-def _vec(x, y, z):
-    return SimpleNamespace(x=x, y=y, z=z)
-
-
-def _quat(x, y, z, w):
-    return SimpleNamespace(x=x, y=y, z=z, w=w)
-
-
-def _obstacle_msg():
-    obstacle = SimpleNamespace(
-        id="path_blocker", source="scripted", owner_robot="",
-        stamp=SimpleNamespace(sec=7,nanosec=8), velocity_valid=True,
-        collision_type=1,
-        collision_dimensions=[0.8],
-        visual_type=1,
-        visual_dimensions=[0.8],
-        visual_mesh_resource="",
-        pose=SimpleNamespace(position=_vec(1.0, 2.0, 3.0), orientation=_quat(0.0, 0.0, 0.0, 1.0)),
-        twist=SimpleNamespace(linear=_vec(0.1, 0.2, 0.3), angular=_vec(0.4, 0.5, 0.6)),
-        color=SimpleNamespace(r=1.0, g=0.2, b=0.1, a=0.8),
-    )
-    return SimpleNamespace(
-        header=SimpleNamespace(frame_id="world", stamp=SimpleNamespace(sec=7, nanosec=8)),
-        obstacles=[obstacle], unavailable_robot_owners=[],
-    )
-
-
-def _robot(tmp_path):
+def _robot():
     robot = Robot.__new__(Robot)
-    robot.node = _Node()
-    robot.prefix = "robot_1_"
+    robot.node = Mock()
+    robot.node.get_clock.return_value.now.return_value.nanoseconds = 1234567890
+    robot.prefix = 'robot_1_'
     robot.sim_time = 4.2
-    robot._replay_obstacle_record_path = tmp_path / "session_dynamic_obstacles.json"
-    robot._replay_obstacle_record = {"schema": "simlab_cmd_replay_dynamic_obstacles_v1", "snapshots": []}
-    robot.dynamic_obstacle_snapshot_provider = _obstacle_msg
+    robot._replay_record_publisher = Mock()
+    robot._replay_record_publisher.get_subscription_count.return_value = 1
+    robot._replay_record_session_id = None
+    robot._replay_record_controller = None
+    robot._replay_record_participant = None
+    robot._replay_record_ready = False
+    robot._replay_record_wait_started = None
+    robot._replay_last_recorded_sim_time = None
+    robot.dynamic_obstacle_snapshot_provider = lambda: NS(obstacles=[NS(id='path_blocker')])
+    robot.recording_coordinator = Mock(session_id='shared-session', recorder_recording=True)
+    robot.recording_coordinator.acquire_replay_recording.return_value = ('shared-session', True)
+    robot.recording_coordinator.records.record.return_value = True
     return robot
 
 
-def test_replay_obstacle_summary_uses_current_snapshot(tmp_path):
-    robot = _robot(tmp_path)
-
-    count, ids = robot._dynamic_obstacle_summary_for_recording()
-
-    assert count == 1
-    assert ids == "path_blocker"
-
-
-def test_replay_obstacle_sidecar_records_start_stop_snapshots(tmp_path):
-    robot = _robot(tmp_path)
-
-    robot._append_replay_obstacle_snapshot("start")
-    robot._append_replay_obstacle_snapshot("stop")
-
-    data = json.loads(robot._replay_obstacle_record_path.read_text(encoding="utf-8"))
-    assert [snapshot["event"] for snapshot in data["snapshots"]] == ["start", "stop"]
-    snapshot = data["snapshots"][0]
-    assert snapshot["dynamic_obstacle_count"] == 1
-    assert snapshot["dynamic_obstacle_ids"] == "path_blocker"
-    obstacle = snapshot["dynamic_obstacles"]["obstacles"][0]
-    assert obstacle["id"] == "path_blocker"
-    assert obstacle["pose"]["position"] == {"x": 1.0, "y": 2.0, "z": 3.0}
-    assert obstacle["twist"]["angular"] == {"x": 0.4, "y": 0.5, "z": 0.6}
-
-
-def test_stop_replay_recording_clears_obstacle_sidecar_state(tmp_path):
-    robot = _robot(tmp_path)
-    robot._replay_record_handle = io.StringIO()
-    robot._replay_record_writer = object()
-    robot._replay_record_path = tmp_path / "session.csv"
-    robot._replay_record_controller = object()
-    robot._replay_last_cmd_body_wrench = [1.0] * 6
-    robot._replay_last_cmd_arm_tau = [1.0] * 5
-    robot._replay_last_recorded_sim_time = 1.0
-
-    robot._stop_replay_session_recording("done")
-
-    assert robot._replay_record_handle is None
-    assert robot._replay_record_writer is None
-    assert robot._replay_record_path is None
-    assert robot._replay_record_controller is None
-    assert robot._replay_obstacle_record_path is None
-    assert robot._replay_obstacle_record is None
-    assert robot._replay_last_recorded_sim_time is None
-
-
-def _recording_fixture(tmp_path):
-    from test_cmd_replay_columns import _controller
-    robot = _robot(tmp_path)
-    robot._replay_record_handle = None
-    robot.cmd_replay_record_dir = tmp_path
-    controller = _controller(vehicle_mode="hold_initial", manipulator_mode="hold_initial")
+def _controller():
+    from test_cmd_replay_columns import _controller as make_controller
+    controller = make_controller(vehicle_mode='hold_initial', manipulator_mode='hold_initial')
+    controller.profile_name = 'example'
+    controller._current_pass = 0
     controller.reset_config = controller._default_reset_config()
-    controller.reset_config["vehicle"]["pose"] = [0, 0, 2, 0, 0, 0]
-    controller.reset_config["manipulator"]["position"] = [3.1, 0.7, 0.4, 2.1, 0]
+    controller.reset_config['vehicle']['pose'] = [0, 0, 2, 0, 0, 0]
+    controller.reset_config['manipulator']['position'] = [3.1, .7, .4, 2.1, 0]
     controller.current_sample_index = lambda: None
-    return robot, controller, {"sim_time": 1.0, "q": [1, 2, 3, 4], "grasper_q": [0]}
+    controller.mark_reset_failed = Mock()
+    return controller
 
 
-def test_recording_uses_actual_hold_targets(tmp_path):
-    robot, controller, state = _recording_fixture(tmp_path)
-    robot._start_replay_session_recording(controller, state)
-    path = robot._replay_record_path
-    robot._record_replay_sample(controller, state, [0] * 6, [0] * 5)
-    robot._stop_replay_session_recording("done")
-    with path.open() as handle:
-        row = next(csv.DictReader(handle))
-    assert float(row["target_vehicle_z"]) == 2.0
-    assert [float(row[f"ref_alpha_axis_{j}"]) for j in "edcb"] == [3.1, 0.7, 0.4, 2.1]
+def _messages(robot):
+    return [json.loads(call.args[0].data) for call in robot._replay_record_publisher.publish.call_args_list]
 
 
-def test_recording_collision_does_not_overwrite_existing_csv(tmp_path, monkeypatch):
-    from datetime import datetime
-    instant = datetime(2026, 10, 7, 12, 0, 0, 123456)
-    monkeypatch.setattr("simlab.robot.datetime", SimpleNamespace(now=lambda: instant))
-    robot, controller, state = _recording_fixture(tmp_path)
-    robot._start_replay_session_recording(controller, state)
-    path = robot._replay_record_path
-    assert "20261007_120000_123456" in path.name
-    robot._record_replay_sample(controller, state, [0] * 6, [0] * 5)
-    robot._stop_replay_session_recording("done")
-    original = path.read_bytes()
-    with pytest.raises(FileExistsError):
-        robot._start_replay_session_recording(controller, state)
-    assert path.read_bytes() == original
+def test_replay_obstacle_summary_uses_current_snapshot():
+    assert _robot()._dynamic_obstacle_summary_for_recording() == (1, 'path_blocker')
 
 
-def test_recording_preserves_generated_robot_identity_and_validity(tmp_path):
-    robot = _robot(tmp_path)
-    message = _obstacle_msg()
-    item = message.obstacles[0]
-    item.id = 'robot/robot_2_'
-    item.owner_robot = 'robot_2_'
-    item.source = 'robot'
-    item.velocity_valid = False
-    message.unavailable_robot_owners = ['robot_3_']
-    record = robot._dynamic_obstacle_array_to_recording_dict(message)
-    assert record['obstacles'][0]['source'] == 'robot'
-    assert record['obstacles'][0]['owner_robot'] == 'robot_2_'
-    assert not record['obstacles'][0]['velocity_valid']
-    assert record['obstacles'][0]['stamp'] == {'sec':7, 'nanosec':8}
-    assert record['unavailable_robot_owners'] == ['robot_3_']
+def test_replay_waits_for_owned_bag_and_sample_subscriber_before_admission():
+    robot, controller = _robot(), _controller()
+    owner = robot.recording_coordinator
+    owner.acquire_replay_recording.return_value = ('shared-session', False)
+    assert not robot._start_replay_session_recording(controller, {'sim_time': 1.})
+    assert not robot._replay_record_ready
+    owner.acquire_replay_recording.return_value = ('shared-session', True)
+    robot._replay_record_publisher.get_subscription_count.return_value = 0
+    assert not robot._start_replay_session_recording(controller, {'sim_time': 1.})
+    robot._replay_record_publisher.get_subscription_count.return_value = 1
+    assert robot._start_replay_session_recording(controller, {'sim_time': 1.})
+    assert robot._replay_record_ready
+    assert owner.records.record.call_args.args[0]['event'] == 'start'
+    robot._replay_record_publisher.publish.assert_not_called()
+    owner.start.assert_not_called()
+
+
+def test_failed_or_replaced_admission_does_not_leave_replay_armed():
+    robot, controller = _robot(), _controller()
+    owner = robot.recording_coordinator
+    owner.acquire_replay_recording.return_value = ('original-session', False)
+    assert not robot._start_replay_session_recording(controller, {'sim_time': 1.})
+    owner.acquire_replay_recording.return_value = ('replacement-session', True)
+    assert not robot._start_replay_session_recording(controller, {'sim_time': 1.})
+    controller.mark_reset_failed.assert_called_once()
+    assert robot._replay_record_participant is None
+    owner.release_replay_recording.assert_called_once()
+    owner.stop.assert_not_called()
+
+
+def test_replay_admission_timeout_releases_participant(monkeypatch):
+    robot, controller = _robot(), _controller()
+    robot.recording_coordinator.acquire_replay_recording.return_value = ('shared-session', False)
+    now = [1.]
+    monkeypatch.setattr('simlab.robot.time.monotonic', lambda: now[0])
+    assert not robot._start_replay_session_recording(controller, {'sim_time': 1.})
+    now[0] = 14.
+    assert not robot._start_replay_session_recording(controller, {'sim_time': 1.})
+    controller.mark_reset_failed.assert_called_once()
+    robot.recording_coordinator.release_replay_recording.assert_called_once()
+
+
+def test_recording_preserves_rows_and_actual_hold_targets_without_files(tmp_path, monkeypatch):
+    robot, controller = _robot(), _controller()
+    state = {'sim_time': 1., 'q': [1, 2, 3, 4], 'grasper_q': [0]}
+    monkeypatch.setattr('simlab.robot.time.time', lambda: 1234.5)
+    assert robot._start_replay_session_recording(controller, state)
+    robot._record_replay_sample(controller, state, [0]*6, [0]*5)
+    row = _messages(robot)[0]['row']
+    assert row['target_vehicle_z'] == 2.
+    assert [row[f'ref_alpha_axis_{axis}'] for axis in 'edcb'] == [3.1, .7, .4, 2.1]
+    assert row['wall_time_sec'] == 1234.5 and row['dynamic_obstacle_ids'] == 'path_blocker'
+    robot._stop_replay_session_recording('done')
+    assert list(tmp_path.iterdir()) == []
+    contexts = [call.args[0] for call in robot.recording_coordinator.records.record.call_args_list]
+    assert [context['event'] for context in contexts] == ['start', 'stop']
+    assert all(context['session_id'] == 'shared-session' for context in contexts)
+    assert all(context['schema'] == 'simlab.replay_session.v1' for context in contexts)
+    robot.recording_coordinator.stop.assert_not_called()
+
+
+def test_replay_samples_are_unique_per_advanced_simulation_time():
+    robot, controller = _robot(), _controller()
+    assert robot._start_replay_session_recording(controller, {'sim_time': 1.})
+    for sim_time in (1., 1., .5, 2.):
+        robot._record_replay_sample(controller, {'sim_time': sim_time}, [0]*6, [0]*5)
+    assert [message['row']['sim_time_sec'] for message in _messages(robot)] == [1., 2.]
+
+
+def test_replaced_session_is_never_stopped_or_labelled_with_old_rows():
+    robot, controller = _robot(), _controller()
+    assert robot._start_replay_session_recording(controller, {'sim_time': 1.})
+    participant = robot._replay_record_participant
+    robot.recording_coordinator.session_id = 'new-user-session'
+    robot._record_replay_sample(controller, {'sim_time': 2.}, [0]*6, [0]*5)
+    robot._replay_record_publisher.publish.assert_not_called()
+    robot.recording_coordinator.release_replay_recording.assert_called_once_with(participant, 'shared-session')
+    robot.recording_coordinator.stop.assert_not_called()
+    assert robot._replay_record_controller is None
+
+
+def test_missing_recording_owner_rejects_optional_recorded_replay():
+    robot, controller = _robot(), _controller()
+    robot.recording_coordinator = None
+    assert not robot._start_replay_session_recording(controller, {'sim_time': 1.})
+    controller.mark_reset_failed.assert_called_once()

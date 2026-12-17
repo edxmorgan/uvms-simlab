@@ -5,6 +5,7 @@
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 
+from time import monotonic
 from functools import partial
 import numpy as np
 from rclpy.node import Node
@@ -252,7 +253,18 @@ class OmplPlanner:
         planner_type: str = "Bitstar",   # "Bitstar" or "RRTstar"
         path_length_threshold: float | None = None,  # optional optimality threshold
         dynamic_obstacle_prediction_speed: float = 0.0,
+        termination_requested=None,
     ):
+        if not np.isfinite(time_limit) or time_limit <= 0:
+            raise ValueError('time_limit must be finite and positive')
+        deadline = monotonic() + float(time_limit)
+        def interrupted():
+            return bool(termination_requested is not None and termination_requested())
+        def condition(phase_deadline):
+            return ob.PlannerTerminationCondition(ob.PlannerTerminationConditionFn(
+                lambda: interrupted() or monotonic() >= phase_deadline))
+        if interrupted():
+            return MotionPlanResult(is_success=False, kind=MotionPlanKind.PATH, message='Planning cancelled')
         # Reset planning data for a clean solve invocation.
         self.ss.clear()
         self._set_search_bounds(self.env_bounds)
@@ -348,13 +360,16 @@ class OmplPlanner:
         full_bounds = np.asarray(self.env_bounds).reshape(3, 2)
         local_search = not np.array_equal(local_bounds, full_bounds)
         self._set_search_bounds(local_bounds)
-        solved = self.ss.solve(float(time_limit) * (0.5 if local_search else 1.0))
-        if local_search and not self.ss.haveExactSolutionPath():
+        first_deadline = min(deadline, monotonic() + float(time_limit) * (0.5 if local_search else 1.0))
+        solved = self.ss.solve(condition(first_deadline))
+        if local_search and not interrupted() and monotonic() < deadline and not self.ss.haveExactSolutionPath():
             # Rebuild planner search data after changing the sampling domain.
             # Preserve start, goal, objective and the shared collision checker.
             self.ss.clear()
             self._set_search_bounds(full_bounds)
-            solved = self.ss.solve(float(time_limit) * 0.5)
+            solved = self.ss.solve(condition(deadline))
+        if interrupted():
+            return MotionPlanResult(is_success=False, kind=MotionPlanKind.PATH, message="Planning cancelled")
         if not solved:
             return MotionPlanResult(
                 is_success=False,
@@ -368,13 +383,13 @@ class OmplPlanner:
                 message='Planner found only an approximate path; requested goal was not reached',
             )
 
-        try:
-            simplify_time = max(0.02, min(0.15, 0.15 * float(time_limit)))
-            self.ss.simplifySolution(simplify_time)
-        except TypeError:
-            self.ss.simplifySolution()
-        except Exception as exc:
-            self.rclpy_node.get_logger().warn(f"OMPL path simplification skipped: {exc}")
+        if not interrupted() and monotonic() < deadline:
+            try:
+                self.ss.simplifySolution(condition(min(deadline, monotonic() + 0.15 * float(time_limit))))
+            except Exception as exc:
+                self.rclpy_node.get_logger().warn(f"OMPL path simplification skipped: {exc}")
+        if interrupted():
+            return MotionPlanResult(is_success=False, kind=MotionPlanKind.PATH, message='Planning cancelled')
 
         path = self.ss.getSolutionPath()
         # Densify first for a smoother arc length estimate
@@ -452,6 +467,7 @@ class Se3OmplPlannerBase(PlannerTemplate):
         time_limit: float,
         robot_collision_radius: float,
         dynamic_obstacle_prediction_speed: float = 0.0,
+        termination_requested=None,
     ) -> MotionPlanResult:
         return self._planner.plan_se3_path(
             start_xyz=start_xyz,
@@ -461,6 +477,7 @@ class Se3OmplPlannerBase(PlannerTemplate):
             time_limit=float(time_limit),
             planner_type=str(self.ompl_planner_type),
             dynamic_obstacle_prediction_speed=float(dynamic_obstacle_prediction_speed),
+            termination_requested=termination_requested,
         )
 
 

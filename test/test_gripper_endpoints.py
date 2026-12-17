@@ -11,11 +11,9 @@ def description(lo='.0004', hi='.0137', prefix='robot_1_'):
     </joint></ros2_control></robot>'''
 
 
-def test_effective_endpoints_and_zero_proportional_error():
+def test_effective_endpoints():
     closed, opened = position_endpoints(description(), 'robot_1__axis_a')
     assert (closed, opened) == (.0004, .0137)
-    for target, stop in [(closed, .0004), (opened, .0137)]:
-        assert 1000 * (target - stop) == 0
 
 
 def test_limits_follow_description_and_robot_prefix():

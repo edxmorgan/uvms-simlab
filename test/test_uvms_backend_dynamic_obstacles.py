@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import pytest
 
 
 class FakeLogger:
@@ -188,7 +189,8 @@ def test_late_replay_reset_cannot_override_mode_roundtrip():
     controller.manipulator_subsystem_mode.return_value = 'direct'
     controller.reset_mode.return_value = 'simulator'
     backend._cmd_replay_controller = lambda robot: controller
-    robot = Mock(controller_name='CmdReplay', _replay_reset_pending=False,
+    robot = Mock(prefix='robot_1_', execution_gate=None,
+                 controller_name='CmdReplay', _replay_reset_pending=False,
                  control_mode=ControlMode.REPLAY, _control_mode_epoch=2)
     assert backend.start_replay(robot)[0]
     controller.playback_status.return_value = 'resetting'
@@ -206,7 +208,7 @@ def test_delayed_waypoint_release_cannot_restart_after_mode_roundtrip():
     backend = UVMSBackendCore.__new__(UVMSBackendCore)
     backend.node = Mock()
     robot = Mock(k_robot=0, control_mode=ControlMode.PLANNER, sim_reset_hold=True,
-                 task_based_controller=False, _control_mode_epoch=1)
+                 task_based_controller=False, _control_mode_epoch=1, motion_request_revision=0)
     backend.robot_selected = robot
     mission = Mock(executing=False, waypoints=[object()])
     backend.vehicle_waypoint_missions = {0: mission}
@@ -230,7 +232,8 @@ def test_stop_replay_clears_preparation_without_stale_callback_rearming():
     controller.manipulator_subsystem_mode.return_value = 'direct'
     controller.reset_mode.return_value = 'simulator'
     backend._cmd_replay_controller = lambda robot: controller
-    robot = Mock(controller_name='CmdReplay', _replay_reset_pending=False,
+    robot = Mock(prefix='robot_1_', execution_gate=None,
+                 controller_name='CmdReplay', _replay_reset_pending=False,
                  control_mode=ControlMode.REPLAY, _control_mode_epoch=2)
     assert backend.start_replay(robot)[0]
     callback = robot.reset_simulation_with_state.call_args.kwargs['on_success']
@@ -240,3 +243,66 @@ def test_stop_replay_clears_preparation_without_stale_callback_rearming():
     callback()
     controller.mark_reset_succeeded.assert_not_called()
     assert backend.start_replay(robot)[0]
+
+
+def test_waypoint_stop_cancels_pending_release_and_late_dispatch():
+    from unittest.mock import Mock
+    from geometry_msgs.msg import Pose
+    from simlab.robot import ControlMode
+    from simlab.uvms_backend import UVMSBackendCore
+    from simlab.vehicle_waypoint_mission import VehicleWaypointMission
+    backend = UVMSBackendCore.__new__(UVMSBackendCore)
+    backend.node = Mock()
+    robot = SimpleNamespace(k_robot=0, prefix='robot_1_', control_mode=ControlMode.PLANNER,
+        sim_reset_hold=True, task_based_controller=False, _control_mode_epoch=1,
+        set_control_mode=Mock(), hold_current_state_with_feedback=Mock(),
+        release_simulation=Mock(return_value=True), stop_vehicle_plan_with_feedback_hold=Mock())
+    backend.robot_selected = robot
+    mission = VehicleWaypointMission(robot.prefix, waypoints=[Pose()])
+    backend.vehicle_waypoint_missions = {0: mission}
+    backend._dispatch_vehicle_waypoint_if_ready = Mock()
+    assert backend.execute_selected_vehicle_waypoints()
+    assert mission.state == 'queued'
+    released = robot.release_simulation.call_args.kwargs['on_success']
+    backend.stop_selected_vehicle_waypoints()
+    robot.stop_vehicle_plan_with_feedback_hold.assert_called_once()
+    assert mission.state == 'idle' and not mission.executing
+    released()  # A delayed acknowledgement cannot restart the stopped mission.
+    assert not mission.executing
+    backend._dispatch_vehicle_waypoint_if_ready.assert_not_called()
+
+
+@pytest.mark.parametrize('parameter', ['rate', 'cooldown', 'lookahead_time', 'safety_margin', 'replan_hysteresis'])
+@pytest.mark.parametrize('invalid', [float('inf'), float('nan')])
+def test_replanning_rejects_nonfinite_configuration_before_mutation(parameter, invalid):
+    from unittest.mock import Mock
+    from simlab.uvms_backend import UVMSBackendCore
+    backend = UVMSBackendCore.__new__(UVMSBackendCore)
+    backend.dynamic_replanning_rate = 3.
+    backend.dynamic_replanning_cooldown = 1.
+    backend.dynamic_replanning_lookahead_time = 4.
+    backend.dynamic_replanning_safety_margin = .25
+    backend.dynamic_replanning_hysteresis = .1
+    backend.dynamic_replanning_enabled = False
+    backend.dynamic_replanner_timer = Mock()
+    backend.dynamic_replanners = {0: Mock()}
+    backend.node = Mock()
+    original = {key: value for key, value in vars(backend).items() if key.startswith('dynamic_replanning_')}
+    request = dict(enabled=True, rate=5., cooldown=2.)
+    request[parameter] = invalid
+    assert not backend.set_dynamic_replanning(**request)[0]
+    assert {key: value for key, value in vars(backend).items() if key.startswith('dynamic_replanning_')} == original
+    backend.dynamic_replanner_timer.cancel.assert_not_called()
+    backend.node.create_timer.assert_not_called()
+    backend.dynamic_replanners[0].configure.assert_not_called()
+    api_request = SimpleNamespace(command='set_dynamic_replanning', enabled=True,
+        rate=0., cooldown=-1., lookahead_time=0., safety_margin=0., replan_hysteresis=0.)
+    setattr(api_request, parameter, invalid)
+    response = SimpleNamespace()
+    backend._backend_world_command_callback(api_request, response)
+    assert not response.success and 'finite' in response.message
+    backend.node.create_timer.assert_not_called()
+    backend.dynamic_replanning_rate = invalid
+    with pytest.raises(ValueError, match='finite'):
+        backend._recreate_dynamic_replanner_timer()
+    backend.dynamic_replanner_timer.cancel.assert_not_called()

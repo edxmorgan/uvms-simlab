@@ -210,20 +210,7 @@ def camera_dynamics_from_profile(profile: dict) -> SimCameraDynamics | None:
 
 
 # Nominal controller layouts for the generated dynamics functions.
-VEHICLE_FIELDS = (
-    'm_x_du', 'm_y_dv', 'm_z_dw', 'mz_g_x_dq', 'mz_g_y_dp',
-    'mz_g_k_dv', 'mz_g_m_du', 'i_x_k_dp', 'i_y_m_dq', 'i_z_n_dr',
-    'weight', 'buoyancy', 'x_g_weight_minus_x_b_buoyancy',
-    'y_g_weight_minus_y_b_buoyancy', 'z_g_weight_minus_z_b_buoyancy',
-    'x_u', 'y_v', 'z_w', 'k_p', 'm_q', 'n_r',
-    'x_uu', 'y_vv', 'z_ww', 'k_pp', 'm_qq', 'n_rr',
-)
-ARM_FIELDS = (
-    ('link_masses', 4), ('link_first_moments', 12), ('link_inertias', 24),
-    ('viscous_friction', 4), ('coulomb_friction', 4), ('static_friction', 4),
-    ('stribeck_velocity', 4), ('gravity_vector', 3), ('payload_com', 3),
-    ('payload_mass', 1), ('base_pose', 6), ('world_pose', 6),
-)
+from bringup.model_store import VEHICLE_FIELDS, ARM_FIELDS
 
 
 def _values(config, key, size):

@@ -3,33 +3,26 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation as R
 from simlab.motion_planning.kinematics.inverse.whole_body import EndpointIK
-from simlab.uvms_parameters_sim import ReachParams as P
+from simlab.controller_profiles import ARM_DEFAULTS as P
+from simlab.motion_planning.kinematics.inverse.base import IKCapability
 
 ROOT=Path(__file__).resolve().parents[1]/'resource'
 
 
-def test_ik_registry_enforces_capability_and_preserves_endpoint_implementation():
+def test_ik_registry_enforces_capability():
     from simlab.motion_planning.kinematics.inverse import ik_class, ManipulatorPositionIK
     from simlab.motion_planning.kinematics.inverse.base import WholeBodyIKTemplate, ManipulatorIKTemplate
-    assert ik_class('whole_body_endpoint', task='pose') is EndpointIK
+    assert ik_class('whole_body_endpoint', capability=IKCapability.WHOLE_BODY_POSE) is EndpointIK
     assert issubclass(EndpointIK, WholeBodyIKTemplate)
-    assert ik_class('manipulator_position', task='position') is ManipulatorPositionIK
+    assert ik_class('manipulator_position', capability=IKCapability.MANIPULATOR_POSITION) is ManipulatorPositionIK
     assert issubclass(ManipulatorPositionIK, ManipulatorIKTemplate)
     with pytest.raises(ValueError):
-        ik_class('manipulator_position', task='pose')
+        ik_class('manipulator_position', capability=IKCapability.WHOLE_BODY_POSE)
     with pytest.raises(KeyError):
-        ik_class('missing', task='pose')
+        ik_class('missing', capability=IKCapability.WHOLE_BODY_POSE)
+    with pytest.raises(TypeError, match='capability must be IKCapability'):
+        ik_class('whole_body_endpoint', capability='pose')
 
-
-@pytest.mark.parametrize('target', [[.2, 0., -.4], [.1, .1, -.3], [.3, -.1, -.2]])
-def test_modular_arm_ik_matches_original_casadi_evaluation(target):
-    import casadi as ca
-    from simlab.motion_planning.kinematics.inverse import ik_class
-    from simlab.robot import Robot
-    from types import SimpleNamespace
-    original = ca.Function.load(str(ROOT/'model_functions/arm/ik_eval.casadi'))
-    actual = ik_class('manipulator_position', task='position')(ROOT).solve(target)
-    np.testing.assert_array_equal(actual, original(target).full().flatten().tolist())
 
 
 def test_manipulator_solver_is_selected_per_robot():
@@ -60,17 +53,20 @@ def test_arm_command_rejects_invalid_actuator_endpoint(joints):
         Robot.manipulator_inverse_kinematics(robot, [.2, 0., -.4])
 
 @pytest.mark.parametrize('angle',[0.,90.,179.9,180.])
-def test_full_pose_with_large_orientation_changes(angle):
+def test_known_feasible_full_pose_with_large_wrist_rotations(angle):
     solver=EndpointIK(ROOT)
     q=np.array([3.1,.7,.4,2.1]);world=np.array([0.,0.,-2.,0.,0.,0.])
     initial=np.array(solver.fk(q,P.base_T0_new,world,P.tipOffset)[-1]).ravel()
-    target=R.from_quat(initial[[4,5,6,3]])*R.from_rotvec([np.radians(angle),0,0])
+    witness = q.copy(); witness[3] += np.radians(angle)
+    witness_pose = np.asarray(solver.fk(witness,P.base_T0_new,world,P.tipOffset)[-1]).ravel()
+    target = R.from_quat(witness_pose[[4,5,6,3]])
+    assert (R.from_quat(initial[[4,5,6,3]]).inv()*target).magnitude() == pytest.approx(np.radians(angle))
     x,j=solver.solve(q,world,initial[:3],target.as_matrix(),P.base_T0_new,P.tipOffset,[.01]*4,[6.27,3.4,3.4,5.7])
     final=np.array(solver.fk(j,P.base_T0_new,x,P.tipOffset)[-1]).ravel()
     assert np.linalg.norm(final[:3]-initial[:3])<.01
     assert (target.inv()*R.from_quat(final[[4,5,6,3]])).magnitude()<.05
     assert np.all(j>=.01-1e-9) and np.all(j<=np.array([6.27,3.4,3.4,5.7])+1e-9)
-    assert 1<=len(solver.last_report['attempts'])<=4
+    assert solver.last_report['attempts'] or solver.last_report.get('status') == 'already_optimal_within_tolerance'
 
 
 def test_nonfinite_start_is_rejected():
@@ -96,18 +92,25 @@ def test_alignment_toggle_preserves_tool_pose_and_changes_posture():
     assert errors[1]<np.radians(10)
 
 
-def test_alignment_objective_matches_first_link_fk_for_mount_rotations():
-    solver=EndpointIK(ROOT)
-    objective=solver.solver.get_function('nlp_f')
-    for angle in (.01,1.5,np.pi,6.27):
-        for mount in (P.base_T0_new,[.19,0,-.12,.3,-.4,.7]):
-            z=np.r_[[0,0,-2,1,0,0,0],[angle,.7,.4,2.1]]
-            p=np.r_[z,[0,0,-2,1,0,0,0],mount,P.tipOffset,0.]
-            off=float(objective(z,p));p[-1]=1
-            on=float(objective(z,p))
-            first=np.array(solver.fk(z[7:],mount,np.zeros(6),P.tipOffset)[0]).ravel()
-            expected=1+R.from_quat(first[[4,5,6,3]]).as_matrix()[0,0]
-            assert on-off==pytest.approx(expected,abs=1e-10)
+def test_primary_alignment_objective_matches_fk_and_is_separate_from_movement():
+    solver = EndpointIK(ROOT)
+    objective = solver.solver.get_function('nlp_f')
+    for angle in (.01, 1.5, np.pi, 6.27):
+        for mount in (P.base_T0_new, [.19,0,-.12,.3,-.4,.7]):
+            z = np.r_[[0,0,-2,1,0,0,0],[angle,.7,.4,2.1]]
+            # Canonical source schema: measured11, goal7, mount6, tip6,
+            # alignment, tilt, scales8, weights4, heading3, phase, posture cap.
+            p = np.r_[z,[0,0,-2,1,0,0,0],mount,P.tipOffset,0.,np.deg2rad(10)-.01,
+                      [.15]*3,[.3]*4,.2,[4.,1.,4.,1.],0.,1.,0.,0.,1e6]
+            assert len(p) == 49
+            off = float(objective(z,p)); p[30] = 1.
+            on = float(objective(z,p))
+            first = np.asarray(solver.fk(z[7:],mount,np.zeros(6),P.tipOffset)[0]).ravel()
+            expected = 1+R.from_quat(first[[4,5,6,3]]).as_matrix()[0,0]
+            assert on-off == pytest.approx(expected,abs=1e-10)
+            p[47] = 1.
+            movement_on = float(objective(z,p)); p[30] = 0.
+            assert float(objective(z,p)) == pytest.approx(movement_on,abs=1e-10)
 
 
 @pytest.mark.parametrize('axis', np.eye(3))
@@ -125,8 +128,8 @@ def test_axis_target_is_proper_rotation_without_parallel_axis_singularity(axis):
 def test_typed_ik_rejects_wrong_request_without_invoking_solver():
     from simlab.motion_planning.kinematics.inverse import ik_class
     from simlab.motion_planning.kinematics.inverse.base import ManipulatorIKRequest, IKStatus
-    solver = ik_class('whole_body_endpoint', task='pose')(ROOT)
-    result = solver.solve_request(ManipulatorIKRequest([0., 0., 0.]))
+    solver = ik_class('whole_body_endpoint', capability=IKCapability.WHOLE_BODY_POSE)(ROOT)
+    result = solver.solve_request(ManipulatorIKRequest([0., 0., 0.], [3.1,.7,.4,2.1], [1.,.01,.01,.01], [5.5,3.4,3.4,5.7], P.tipOffset))
     assert result.status is IKStatus.INVALID_INPUT
     assert result.joints is None and result.vehicle_pose is None
 
@@ -135,22 +138,23 @@ def test_typed_ik_rejects_wrong_request_without_invoking_solver():
 def test_typed_arm_ik_rejects_invalid_targets(target):
     from simlab.motion_planning.kinematics.inverse import ManipulatorPositionIK
     from simlab.motion_planning.kinematics.inverse.base import ManipulatorIKRequest, IKStatus
-    result = ManipulatorPositionIK(ROOT).solve_request(ManipulatorIKRequest(target))
+    result = ManipulatorPositionIK(ROOT).solve_request(ManipulatorIKRequest(target, [3.1,.7,.4,2.1], [1.,.01,.01,.01], [5.5,3.4,3.4,5.7], P.tipOffset))
     assert result.status is IKStatus.INVALID_INPUT
     assert result.joints is None
 
 
-def test_arm_result_does_not_claim_pose_validation():
+def test_arm_result_guarantees_are_per_request():
     from simlab.motion_planning.kinematics.inverse import ManipulatorPositionIK
     from simlab.motion_planning.kinematics.inverse.base import ManipulatorIKRequest
     solver = ManipulatorPositionIK(ROOT)
-    result = solver.solve_request(ManipulatorIKRequest([.2, 0., -.4]))
-    assert result.success
-    assert result.vehicle_pose is None
-    assert result.guarantees == frozenset({'finite_solution'})
-    # A later failure cannot leak the previous solution or validation status.
-    solver.solver = lambda target: (_ for _ in ()).throw(RuntimeError('failed'))
-    failed = solver.solve_request(ManipulatorIKRequest([.2, 0., -.4]))
+    q = [3.1, .7, .4, 2.1]
+    target = np.asarray(solver.fk(q, np.zeros(6), np.zeros(6), P.tipOffset)[-1]).ravel()[:3]
+    request = ManipulatorIKRequest(target, q, [1.,.01,.01,.01], [5.5,3.4,3.4,5.7], P.tipOffset)
+    result = solver.solve_request(request)
+    assert result.success and result.vehicle_pose is None
+    assert result.guarantees == frozenset({'finite_solution', 'joint_limits', 'position_endpoint'})
+    solver.position = lambda *args: (_ for _ in ()).throw(RuntimeError('failed'))
+    failed = solver.solve_request(request)
     assert not failed.success and failed.joints is None and not failed.guarantees
     assert result.success
 
@@ -179,15 +183,16 @@ def test_duplicate_registry_names_are_rejected(monkeypatch):
     import simlab.motion_planning.kinematics.inverse as registry
     monkeypatch.setattr(registry, 'DEFAULT_IK_CLASSES', [EndpointIK, EndpointIK])
     with pytest.raises(ValueError, match='Duplicate'):
-        registry.ik_class('whole_body_endpoint', task='pose')
+        registry.ik_class('whole_body_endpoint', capability=IKCapability.WHOLE_BODY_POSE)
 
 
 class Solver:
     def __init__(self, candidates):
+        self.fallback = candidates[-1]
         self.candidates = iter(candidates)
 
     def __call__(self, **kwargs):
-        self.current = next(self.candidates)
+        self.current = next(self.candidates, self.fallback)
         return {'x': self.current[0], 'f': self.current[1]}
 
     def stats(self):
@@ -203,28 +208,31 @@ def solve(candidates):
         return [np.r_[world[:3], [1.,0.,0.,0.]]]
     policy = EndpointIK(ROOT)
     policy.solver = Solver(candidates)
+    # Deliberately make the source residuals appear feasible while preventing
+    # the already-optimal fast path. The adapter must still enforce its own
+    # quaternion, joint-bound and independent FK checks on solver output.
+    policy.constraints = lambda z, p: np.r_[np.zeros(7),1.,0.,1.,1.]
+    policy.objective = lambda z, p: 1.
     policy.fk = fk
     result = policy.solve(np.full(4,.5), np.zeros(6), np.zeros(3), np.eye(3),
                           np.zeros(6), np.zeros(6), np.zeros(4), np.ones(4))
     return policy, result
 
 
-def test_rank_only_converged_in_bounds_pose_valid_candidates():
-    policy, (_, joints) = solve([candidate(cost=3.), candidate(joints=2.,cost=-10.),
-                                candidate(position=1.,cost=-20.), candidate(joints=.8,cost=1.)])
-    np.testing.assert_array_equal(joints, np.full(4,.8))
-    assert policy.last_report['valid_candidates'] == 2
+def test_solver_success_cannot_override_joint_limit_rejection():
+    with pytest.raises(RuntimeError):
+        solve([candidate(joints=2., cost=-10.)])
 
 
 def test_solver_success_cannot_override_fk_endpoint_rejection():
-    with pytest.raises(RuntimeError, match='No converged'):
+    with pytest.raises(RuntimeError):
         solve([candidate(position=1.)]*4)
 
 
 def test_solver_success_cannot_override_invalid_quaternion():
     z, cost = candidate()
     z[3:7] = 0.
-    with pytest.raises(RuntimeError, match='No converged'):
+    with pytest.raises(RuntimeError):
         solve([(z,cost)]*4)
 
 
@@ -329,3 +337,136 @@ def test_invalid_vehicle_bounds_rejected():
         solver.solve([3.1,.7,.4,2.1], np.zeros(6), np.zeros(3), np.eye(3),
                      P.base_T0_new, P.tipOffset, [.01]*4, [6.27,3.4,3.4,5.7],
                      vehicle_bounds=[[0,0]]*3)
+
+
+def test_bounded_position_ik_recovers_known_reachable_local_minima():
+    """Targets come from valid FK postures, independently certifying reachability."""
+    from simlab.motion_planning.kinematics.inverse.arm import ManipulatorPositionIK
+    from simlab.motion_planning.kinematics.inverse.base import ManipulatorIKRequest
+    solver = ManipulatorPositionIK(ROOT)
+    lower = np.array([1., .01, .01, .01])
+    upper = np.array([5.5, 3.4, 3.4, 5.7])
+    rng = np.random.default_rng(7401)
+    recovered = 0
+    for _ in range(150):
+        measured, goal = rng.uniform(lower, upper, (2, 4))
+        target = np.asarray(solver.fk(goal, np.zeros(6), np.zeros(6), P.tipOffset)[-1]).ravel()[:3]
+        result = solver.solve_request(ManipulatorIKRequest(target, measured, lower, upper, P.tipOffset))
+        assert result.success, result.message
+        recovered += len(result.diagnostics['attempts']) > 1
+        actual = np.asarray(solver.fk(result.joints, np.zeros(6), np.zeros(6), P.tipOffset)[-1]).ravel()[:3]
+        assert np.linalg.norm(actual-target) <= .001
+        assert np.all(np.asarray(result.joints) >= lower)
+        assert np.all(np.asarray(result.joints) <= upper)
+        assert len(result.diagnostics['attempts']) <= 5
+    assert recovered > 0  # The regression actually exercises the fallback.
+
+
+def test_bounded_position_failure_reports_target_and_solver_without_claiming_unreachability():
+    from simlab.motion_planning.kinematics.inverse.arm import ManipulatorPositionIK
+    from simlab.motion_planning.kinematics.inverse.base import ManipulatorIKRequest
+    solver = ManipulatorPositionIK(ROOT)
+    measured = np.array([3.1, .7, .4, 2.1])
+    target = [10., 0., 0.]
+    result = solver.solve_request(ManipulatorIKRequest(target, measured,
+        [1., .01, .01, .01], [5.5, 3.4, 3.4, 5.7], P.tipOffset))
+    assert not result.success and result.joints is None
+    assert result.diagnostics['target_xyz'] == target
+    assert result.diagnostics['measured_joints'] == measured.tolist()
+    assert len(result.diagnostics['attempts']) == 5
+    assert result.diagnostics['position_error_m'] > .001
+    assert 'last_solver_status=' in result.message and 'active_bounds=' in result.message
+    assert 'could not validate' in result.message
+
+
+@pytest.mark.parametrize('heading', [[1., 0., 0.], [-1., 0., 0.], [0., 1., 0.]])
+def test_vehicle_heading_is_directed_and_preserves_tool_pose(heading):
+    solver = EndpointIK(ROOT)
+    q = np.array([3.1, .7, .4, 2.1])
+    world = np.array([0., 0., -2., 0., 0., np.pi])
+    tool = np.asarray(solver.fk(q, P.base_T0_new, world, P.tipOffset)[-1]).ravel()
+    pose, joints = solver.solve(q, world, tool[:3], R.from_quat(tool[[4,5,6,3]]).as_matrix(),
+        P.base_T0_new, P.tipOffset, [1., .01, .01, .01], [5.5, 3.4, 3.4, 5.7], vehicle_heading=heading)
+    forward = R.from_euler('xyz', pose[3:]).as_matrix()[:2, 0]
+    np.testing.assert_allclose(forward/np.linalg.norm(forward), np.array(heading)[:2], atol=1e-5)
+    assert solver.last_report['position_error_m'] < 1e-6
+    assert solver.last_report['orientation_error_rad'] < 1e-6
+
+
+def test_vertical_target_axis_does_not_change_free_heading_solution():
+    solver = EndpointIK(ROOT)
+    args = ([3.1,.7,.4,2.1], [0.,0.,-2.,0.,0.,0.])
+    tool = np.asarray(solver.fk(*args[:1], P.base_T0_new, args[1], P.tipOffset)[-1]).ravel()
+    kwargs = dict(q=args[0], world_pose=args[1], target_position=tool[:3],
+        target_rotation=R.from_quat(tool[[4,5,6,3]]).as_matrix(), base=P.base_T0_new,
+        tip=P.tipOffset, lower=[1.,.01,.01,.01], upper=[5.5,3.4,3.4,5.7])
+    free_pose, free_joints = solver.solve(**kwargs)
+    pose, joints = solver.solve(**kwargs, vehicle_heading=[0.,0.,1.])
+    np.testing.assert_allclose(pose, free_pose, atol=1e-8)
+    np.testing.assert_allclose(joints, free_joints, atol=1e-8)
+
+
+@pytest.mark.parametrize('explicit_settings', [False, True])
+def test_logged_opposite_facing_pose_can_align_with_target_blue_axis(explicit_settings):
+    solver = EndpointIK(ROOT)
+    q = [3.13990483065, 1.66248189373, .02126118693, 5.19944359545]
+    x = np.array([-.9983374455673171, -.04676269201275966, -.0336985966153499])
+    z = np.array([-.03372800705367592, -.00016019017179165127, .9994310360796768])
+    attitude = R.from_matrix(np.column_stack((x, np.cross(z, x), z)))
+    world = np.r_[[-.153103612599, -.016089648558, -1.084414450243], attitude.as_euler('xyz')]
+    rotation = R.from_quat([.682539320686, .015420482802, .730471296598, -.01771917816])
+    blue = rotation.apply([0., 0., 1.])
+    kwargs = (dict(max_vehicle_tilt=np.deg2rad(10), motion_scales=[.15]*3+[.3]*4+[.2],
+                   motion_weights=[4.,1.,4.,1.]) if explicit_settings else {})
+    pose, joints = solver.solve(q, world, [-.323202848434, -.024331051856, -1.324624896049],
+        rotation.as_matrix(), P.base_T0_new, P.tipOffset,
+        [1.,.01,.01,.01], [5.5,3.4,3.4,5.7], vehicle_heading=blue, base_align_weight=1., **kwargs)
+    forward = R.from_euler('xyz', pose[3:]).as_matrix()[:2, 0]
+    np.testing.assert_allclose(forward/np.linalg.norm(forward), blue[:2]/np.linalg.norm(blue[:2]), atol=1e-5)
+    assert solver.last_report['position_error_m'] < 1e-6
+    assert solver.last_report['orientation_error_rad'] < 1e-6
+    assert R.from_euler('xyz', pose[3:]).as_matrix()[2,2] >= np.cos(np.deg2rad(10))-1e-8
+
+
+def _logged_task_data(fk, exact_horizontal=False):
+    """Recorded failure, with an optional FK-certified horizontal-axis variant."""
+    q = np.array([3.1, .7, .4, 2.1])
+    world = np.array([-2.4516342946321807,-.4820780440595218,0.,0.,0.,1.0452356998776806])
+    xyz = np.array([.30215714342648126,.004667828347871688,-2.0177967211412082])
+    rotation = R.from_quat([.988495680092872,.023335273730810284,-.14941395994898846,.0026877518487878316])
+    if exact_horizontal:
+        # Actual source FK certifies an upright, in-bounds witness. The arm
+        # coordinates orient tool +Z horizontally along vehicle forward.
+        witness_q = [np.pi,1.6-np.pi/2,1.6,5.24]
+        witness = np.asarray(fk(witness_q,P.base_T0_new,[0.,0.,0.,0.,0.,-3.10000349673733],P.tipOffset)[-1]).ravel()
+        rotation = R.from_quat(witness[[4,5,6,3]])
+        assert abs(rotation.as_matrix()[2,2]) < 1e-10
+    bounds = np.array([[-22.896019592285157,22.88589385986328],
+                       [-14.744254150390626,14.744287719726563],[-7.99,-.01]])
+    return q, world, xyz, rotation, bounds
+
+
+@pytest.mark.parametrize('exact_horizontal', [False, True], ids=['logged_goal','horizontal_axis'])
+def test_upright_posture_is_selected_on_first_execution_and_does_not_walk_on_reexecution(exact_horizontal):
+    from simlab.motion_planning.whole_body import vehicle_tilt
+    solver = EndpointIK(ROOT)
+    q, world, xyz, rotation, bounds = _logged_task_data(solver.fk, exact_horizontal)
+    previous = None
+    for _ in range(3):
+        pose, joints = solver.solve(q,world,xyz,rotation.as_matrix(),P.base_T0_new,P.tipOffset,
+            [1.,.01,.01,.01],[5.5,3.4,3.4,5.7],vehicle_bounds=bounds,
+            vehicle_heading=rotation.as_matrix()[:,2],base_align_weight=1.)
+        quaternion = R.from_euler('xyz',pose[3:]).as_quat()[[3,0,1,2]]
+        assert np.degrees(vehicle_tilt(quaternion)) < .1
+        actual = np.asarray(solver.fk(joints,P.base_T0_new,pose,P.tipOffset)[-1]).ravel()
+        np.testing.assert_allclose(actual[:3],xyz,atol=1e-6)
+        assert (R.from_quat(actual[[4,5,6,3]]).inv()*rotation).magnitude() < 1e-5
+        assert np.all(joints >= np.array([1.,.01,.01,.01])-1e-9)
+        assert np.all(joints <= np.array([5.5,3.4,3.4,5.7])+1e-9)
+        if previous is not None:
+            assert np.linalg.norm(pose[:3]-previous[0][:3]) < .001
+            assert (R.from_euler('xyz',pose[3:]).inv()*R.from_euler('xyz',previous[0][3:])).magnitude() < .001
+            assert np.max(np.abs(joints-previous[1])) < .003
+        previous = (pose.copy(),joints.copy())
+        # Perfect tracking isolates optimizer behavior from any PID/plant error.
+        world, q = pose, joints

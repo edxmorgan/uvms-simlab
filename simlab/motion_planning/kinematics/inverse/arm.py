@@ -1,31 +1,35 @@
 """Arm-base position IK using the same exported FK as the controller."""
 from pathlib import Path
 import threading
+import time
 import casadi as ca
 import numpy as np
 from scipy.optimize import least_squares
-import time
+from scipy.stats import qmc
 
 from .base import ManipulatorIKTemplate, ManipulatorIKRequest, IKResult, IKStatus, finite_vector
 
 
 class ManipulatorPositionIK(ManipulatorIKTemplate):
-    """Bounded, measured-pose-seeded position IK; legacy analytic evaluation remains explicit."""
+    """Bounded position IK with measured-posture priority and model-based retries."""
     registry_name = 'manipulator_position'
 
     def __init__(self, resource_directory):
-        self.solver = ca.Function.load(str(Path(resource_directory) / 'model_functions/arm/ik_eval.casadi'))
-        self.last_report = {}
         self.lock = threading.Lock()
         self.fk = ca.Function.load(str(Path(resource_directory) / 'model_functions/arm/fk_eval.casadi'))
+        joints, tip = ca.MX.sym('joints', 4), ca.MX.sym('tip', 6)
+        position = self.fk(joints, np.zeros(6), np.zeros(6), tip)[-1][:3]
+        self.position = ca.Function('arm_position', [joints, tip], [position])
+        self.position_jacobian = ca.Function('arm_position_jacobian', [joints, tip],
+                                             [ca.jacobian(position, joints)])
+        # Retry seeds span the actuator box; FK ranks them only if the measured
+        # posture's local solve fails. They are never intermediate commands.
+        self.unit_seeds = qmc.Sobol(4, scramble=False).random_base2(6)
+        self.seed_positions = self.position.map(len(self.unit_seeds))
 
     def solve_request(self, request):
         if not isinstance(request, ManipulatorIKRequest):
             return IKResult(IKStatus.INVALID_INPUT, message='Expected arm-base position request')
-        # Old offline callers can still evaluate the analytic model. Robot command
-        # requests always supply measured joints, actuator bounds and tool offset.
-        if all(getattr(request, key) is None for key in ('q', 'lower', 'upper', 'tip')):
-            return super().solve_request(request)
         try:
             target = finite_vector(request.target_position, 3, 'target')
             q, lower, upper = (finite_vector(getattr(request, key), 4, key)
@@ -38,30 +42,55 @@ class ManipulatorPositionIK(ManipulatorIKTemplate):
         except (ValueError, TypeError) as error:
             return IKResult(IKStatus.INVALID_INPUT, message=str(error))
         start = time.monotonic()
+        attempts = []
         try:
             def position_error(joints):
-                pose = np.asarray(self.fk(joints, np.zeros(6), np.zeros(6), tip)[-1]).reshape(-1)
-                return finite_vector(pose, 7, 'FK pose')[:3] - target
+                return finite_vector(np.asarray(self.position(joints, tip)).ravel(), 3, 'FK position') - target
+
             def residual(joints):
                 # Resolve position-only redundancy toward the measured posture.
                 return np.r_[position_error(joints), 1e-5 * (joints-q)]
-            with self.lock:
-                # Bounds constrain commands, not observations. Keep q unchanged
-                # in the posture objective; project only the optimizer seed.
-                result = least_squares(residual, np.clip(q, lower, upper), bounds=(lower, upper),
-                                       max_nfev=100, ftol=1e-10, xtol=1e-10, gtol=1e-10)
-                error = float(np.linalg.norm(position_error(result.x)))
-            if not result.success or error > request.position_tolerance:
-                raise ValueError(f'Arm IK could not reach target within bounds: position error {error:.4f} m')
-            return IKResult(IKStatus.SUCCESS, joints=tuple(result.x),
-                            guarantees=frozenset({'finite_solution', 'joint_limits', 'position_endpoint'}),
-                            diagnostics={'position_error_m': error, 'elapsed_seconds': time.monotonic()-start})
-        except (ValueError, RuntimeError) as error:
-            return IKResult(IKStatus.FAILED, message=str(error))
 
-    def solve(self, target_position):
-        # Keep the existing evaluation and output ordering exactly as before.
-        with self.lock:
-            result = self.solver(target_position).full().flatten().tolist()
-        self.last_report = {'task': self.task}
-        return result
+            def jacobian(joints):
+                return np.vstack((np.asarray(self.position_jacobian(joints, tip)), 1e-5*np.eye(4)))
+
+            best_error = np.inf
+            with self.lock:
+                seeds = [np.clip(q, lower, upper)]
+                for attempt in range(5):
+                    if attempt == 1:
+                        pool = lower + self.unit_seeds*(upper-lower)
+                        positions = np.asarray(self.seed_positions(pool.T,
+                            np.repeat(tip[:, None], len(pool), axis=1))).T
+                        nearest = np.argsort(np.linalg.norm(positions-target, axis=1))[:4]
+                        seeds.extend(pool[nearest])
+                    # Bounds constrain commands, not observations. Keep the
+                    # measured q unchanged in the posture objective.
+                    result = least_squares(residual, seeds[attempt], jac=jacobian,
+                        bounds=(lower, upper), max_nfev=100,
+                        ftol=1e-10, xtol=1e-10, gtol=1e-10)
+                    error = float(np.linalg.norm(position_error(result.x)))
+                    best_error = min(best_error, error)
+                    attempts.append(dict(position_error_m=error, solver_status=int(result.status),
+                                         evaluations=result.nfev,
+                                         active_bounds=result.active_mask.tolist()))
+                    diagnostics = dict(position_error_m=error, attempts=list(attempts),
+                        elapsed_seconds=time.monotonic()-start, target_xyz=target.tolist(),
+                        measured_joints=q.tolist())
+                    if (result.success and error <= request.position_tolerance
+                            and np.isfinite(result.x).all()
+                            and np.all(result.x >= lower) and np.all(result.x <= upper)):
+                        return IKResult(IKStatus.SUCCESS, joints=tuple(result.x),
+                            guarantees=frozenset({'finite_solution', 'joint_limits', 'position_endpoint'}),
+                            diagnostics=diagnostics)
+            diagnostics['position_error_m'] = best_error
+            return IKResult(IKStatus.FAILED,
+                message=(f'Arm IK could not validate target within bounds after {len(attempts)} attempts: '
+                         f'best position error {best_error:.4f} m; '
+                         f'target_xyz={target.tolist()}, measured_joints={q.tolist()}, '
+                         f'last_solver_status={attempts[-1]["solver_status"]}, '
+                         f'active_bounds={attempts[-1]["active_bounds"]}'),
+                diagnostics=diagnostics)
+        except (ValueError, RuntimeError) as error:
+            return IKResult(IKStatus.FAILED, message=str(error),
+                            diagnostics=dict(attempts=attempts, elapsed_seconds=time.monotonic()-start))

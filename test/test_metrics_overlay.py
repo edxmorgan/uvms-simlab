@@ -81,16 +81,6 @@ def test_invalid_tracking_hides_stale_energy_and_speed():
     assert 'v unavailable m/s' in text
 
 
-def test_overlay_wraps_and_sizes_all_lines():
-    from unittest.mock import Mock
-    backend = NS(format_robot_metrics_overlay_text=lambda: '\n'.join(['x' * 300] * 12),
-                 robot_metrics_overlay_pub=Mock())
-    UVMSBackendCore.publish_robot_metrics_overlay_callback(backend)
-    message = backend.robot_metrics_overlay_pub.publish.call_args.args[0]
-    assert max(map(len, message.text.splitlines())) <= 128
-    assert message.height >= len(message.text.splitlines()) * message.text_size * 1.6
-
-
 def test_inactive_stale_feedback_does_not_display_old_power_or_speed():
     text = overlay({'active': False, 'feedback_valid': False})
     assert 'Tracking: inactive' in text

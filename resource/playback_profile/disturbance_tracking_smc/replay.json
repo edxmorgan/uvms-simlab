@@ -1,0 +1,131 @@
+{
+  "csv": "commands.csv",
+  "time_column": "time_sec",
+  "columns": {
+    "vehicle": [
+      "target_ned_x",
+      "target_ned_y",
+      "target_ned_z",
+      "target_ned_roll",
+      "target_ned_pitch",
+      "target_ned_yaw"
+    ],
+    "vehicle_velocity": [
+      "target_body_u",
+      "target_body_v",
+      "target_body_w",
+      "target_body_p",
+      "target_body_q",
+      "target_body_r"
+    ],
+    "vehicle_acceleration": [
+      "target_body_du",
+      "target_body_dv",
+      "target_body_dw",
+      "target_body_dp",
+      "target_body_dq",
+      "target_body_dr"
+    ],
+    "manipulator": [
+      "arm_ref_axis_e",
+      "arm_ref_axis_d",
+      "arm_ref_axis_c",
+      "arm_ref_axis_b",
+      "arm_ref_axis_a"
+    ],
+    "manipulator_velocity": [
+      "arm_dref_axis_e",
+      "arm_dref_axis_d",
+      "arm_dref_axis_c",
+      "arm_dref_axis_b",
+      "arm_dref_axis_a"
+    ],
+    "manipulator_acceleration": [
+      "arm_ddref_axis_e",
+      "arm_ddref_axis_d",
+      "arm_ddref_axis_c",
+      "arm_ddref_axis_b",
+      "arm_ddref_axis_a"
+    ]
+  },
+  "playback": {
+    "repeats": 1
+  },
+  "subsystem_mode": {
+    "vehicle": "track_reference",
+    "manipulator": "track_reference",
+    "feedback_controller": "SMC"
+  },
+  "reset": {
+    "hardware_settle": {
+      "controller": "PID",
+      "position_tolerance": 0.18,
+      "velocity_tolerance": 0.03,
+      "vehicle_position_tolerance": 0.08,
+      "vehicle_velocity_tolerance": 0.05,
+      "timeout_sec": 30.0
+    },
+    "reset_manipulator": true,
+    "reset_vehicle": true,
+    "require_release_after_reset": false,
+    "manipulator": {
+      "enabled": true,
+      "position": [
+        3.140341283816209,
+        1.8601439495990852,
+        2.1074042638355572,
+        2.086109615679226,
+        0.0004
+      ],
+      "velocity": [
+        6.469215703702265e-307,
+        6.579286637824984e-307,
+        -6.490347996456501e-307,
+        -5.838489274616416e-307,
+        0.0
+      ]
+    },
+    "vehicle": {
+      "enabled": true,
+      "pose": [
+        1.5859284191837772,
+        1.8079231213141072,
+        2.12458239931302,
+        6.968821508191578e-05,
+        0.00014830821622168307,
+        0.9916826707214672
+      ],
+      "twist": [
+        -0.00015333419750973045,
+        0.0008500430599513791,
+        0.0006026536082762826,
+        0.00012587193871670504,
+        -0.00017560915043236371,
+        1.795498297124412e-05
+      ],
+      "wrench": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "robot_dynamics_profile": "dory_alpha"
+  },
+  "recording": {
+    "enabled": false
+  },
+  "source": {
+    "bag": "/home/mr-robot/ros_ws/recordings/20261205_112454_329561_0f53b8aa/mcap",
+    "robot_prefix": "robot_1_",
+    "topic": "dynamic_joint_states",
+    "start_time_sec": 0.0,
+    "end_time_sec": null,
+    "arm_interface": "effort",
+    "time_window_clock": "bag receive time",
+    "playback_clock": "reference message stamp"
+  },
+  "reference_curve": "reference_curve.npz"
+}

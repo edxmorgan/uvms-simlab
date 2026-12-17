@@ -1,0 +1,28 @@
+# Shared task-endpoint policy and directed whole-body planning defaults. Derivatives are body FRD
+# linear/angular components followed by the four exported arm joint coordinates.
+# Scene XYZ bounds, arm position/rate bounds and nominal arm effort budgets
+# come from their existing owners when this profile is selected.
+schema_version: 2
+# Source posture optimum is retained during the minimum-motion tie-break.
+posture_tolerance: 0.000001
+# Shared reduced endpoint search, also used for whole-body RRT goal generation.
+endpoint_search_branches: 4
+endpoint_search_time_budget: 0.2
+# Seconds-equivalent travel-facing preference, subordinate to all hard limits.
+# Accumulated motion retains the existing translation/arm/rotation weights.
+heading_preference_weight: 1.0
+# Operating-posture cone in radians (10 degrees); not a hardware safety limit.
+max_vehicle_tilt: 0.17453292519943295
+# Reserve 0.01 rad (0.573 degrees) for attitude tracking error. Nominal goals
+# and sampled paths use the inner cone. Settled starts up to 10 deg + margin
+# require a collision/dynamics-checked return, without increasing measured tilt.
+vehicle_tilt_tracking_margin: 0.01
+model_profile: dory_alpha
+# Comparison mode: full-link point samples replace the continuous clearance proof.
+# Timing, actuator feasibility and source task constraints remain active.
+collision_validation: sampled
+velocity_limits: [0.18, 0.18, 0.18, 0.24, 0.24, 0.24, 0.36, 0.36, 0.36, 0.36]
+acceleration_limits: [0.1, 0.1, 0.1, 0.2, 0.2, 0.2, 0.5, 0.5, 0.5, 0.5]
+jerk_limits: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+# Conservative planning force budget per thruster, in newtons.
+thruster_effort_bounds: [-30.0, 30.0]

@@ -50,6 +50,9 @@ def parse_args(argv=None):
     p.add_argument('--correlation-time', type=float, default=2.,
                    help='Correlated Gaussian e-folding time in seconds (default: 2)')
     p.add_argument('--seed', type=int, default=0, help='Gaussian noise seed (uint32, default: 0)')
+    p.add_argument('--synchronize-execution', action='store_true',
+                   help='Arm while paused after reset; waveform begins with execution, without the standalone baseline')
+    p.add_argument('--execution-id', default='', help='Execution identity required for synchronized injection')
     p.add_argument('--ready-fd', type=int, help=argparse.SUPPRESS)
     p.add_argument('--no-plot', action='store_true')
     p.add_argument('--close-on-finish', action='store_true', help='Close live plot after injection')
@@ -64,6 +67,13 @@ def validate_options(a):
     """Validate/normalize waveform options independently of CLI or ROS transport."""
     def invalid(message):
         raise ValueError(message)
+
+    a.synchronize_execution = bool(getattr(a, 'synchronize_execution', False))
+    a.execution_id = getattr(a, 'execution_id', '')
+    if a.synchronize_execution and (not a.execution_id or len(a.execution_id)>128):
+        invalid('Synchronized injection requires a nonempty execution id of at most 128 characters')
+    if a.execution_id and not a.synchronize_execution:
+        invalid('An execution id requires --synchronize-execution')
 
     a.space = getattr(a, 'space', 'generalized')
     a.wrench_frame = getattr(a, 'wrench_frame', 'tool')

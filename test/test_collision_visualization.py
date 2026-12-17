@@ -3,11 +3,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from sensor_msgs_py import point_cloud2
 from visualization_msgs.msg import Marker
+from rclpy.time import Time
 
 from simlab.collision_contact import CollisionNode
-from simlab.voxel_viz import VoxelVizNode
 from test_dynamic_collision_geometry import fcl_world, model, obstacle, update
 
 
@@ -42,29 +41,6 @@ def test_contact_and_nearest_markers_follow_dynamic_scene(monkeypatch, kind, dim
     assert not any(m.ns == 'nearest_env' for m in messages)
     assert any(m.text.startswith('CONTACT:') for m in messages)
     assert all(m.lifetime.sec == 1 for m in messages[1:])
-
-
-@pytest.mark.parametrize('layer', ['static', 'dynamic'])
-def test_voxel_cloud_pose_updates_and_removal(layer):
-    node = VoxelVizNode.__new__(VoxelVizNode)
-    node.scene_participant = SimpleNamespace(held=False)
-    node.world_frame = 'world'
-    node._signatures = {}
-    node.max_display_points = 250000
-    node.caches = {layer: SimpleNamespace(request=lambda spec: np.array([[1., 0., 0.]]))}
-    messages = []
-    publisher = SimpleNamespace(publish=messages.append)
-    source = ((1, (1.,), '', ()), np.eye(3), np.array([2., 3., 4.]))
-    node._publish_sources(layer, publisher, [source])
-    cloud = messages[-1]
-    assert cloud.header.frame_id == 'world'
-    assert cloud.header.stamp.sec == 0
-    points = point_cloud2.read_points_numpy(cloud, field_names=('x', 'y', 'z'))
-    np.testing.assert_allclose(points, [[3., 3., 4.]])
-    node._publish_sources(layer, publisher, [source])
-    assert len(messages) == 1  # Retained data; no unchanged full-cloud traffic.
-    node._publish_sources(layer, publisher, [])
-    assert messages[-1].width == 0  # Deleted objects must disappear.
 
 
 def test_contact_display_reports_unavailable_robot_snapshot(monkeypatch):
@@ -137,3 +113,63 @@ def test_scene_switch_rejects_teleop_before_changing_control(monkeypatch):
     assert not backend.scene_transition
     robot.hold_current_state_with_feedback.assert_not_called()
     robot._zero_teleop_commands.assert_not_called()
+
+
+def scene_backend(tmp_path, positions):
+    """Real mesh/FCL geometry with a translated obstacle and a floor."""
+    from unittest.mock import Mock
+    from geometry_msgs.msg import Pose
+    from tf2_ros import Buffer
+    from simlab import environment_scene
+    import trimesh
+    cube, floor = tmp_path/'cube.stl', tmp_path/'floor.stl'
+    trimesh.creation.box(extents=[2.,2.,2.]).export(cube)
+    trimesh.creation.box(extents=[30.,30.,.1]).export(floor)
+    def description(name, x):
+        return f'''<robot name="scene"><link name="world"/>
+        <link name="world_bottom"><collision><geometry><mesh filename="file://{floor}"/></geometry></collision></link>
+        <joint name="floor" type="fixed"><parent link="world"/><child link="world_bottom"/><origin xyz="0 0 -8" rpy="0 0 0"/></joint>
+        <link name="bathymetry_{name}"><collision><geometry><mesh filename="file://{cube}"/></geometry></collision></link>
+        <joint name="obstacle" type="fixed"><parent link="world"/><child link="bathymetry_{name}"/><origin xyz="{x} 0 -2" rpy="0 0 0"/></joint></robot>'''
+    old, candidate = description('old', 10), description('new', 3)
+    world = environment_scene.FCLWorld(old, vehicle_radius=.623)
+    robots=[]
+    for index, xyz in enumerate(positions):
+        pose=Pose(); pose.position.x,pose.position.y,pose.position.z=xyz
+        robots.append(SimpleNamespace(prefix=f'robot_{index+1}_',
+            _pose_from_state_in_frame=lambda _, pose=pose: pose))
+    node=Mock(); node.get_clock.return_value.now.return_value.to_msg.return_value=Time().to_msg()
+    buffer=Buffer()
+    environment_scene.seed_environment_tf(buffer, old, node)
+    backend=SimpleNamespace(node=node, world_frame='world', fcl_world=world,
+                            robots=robots, urdf_string=old, tf_buffer=buffer)
+    environment_scene.attach_backend(backend)
+    return backend, candidate
+
+
+@pytest.mark.parametrize('positions', [([4.,0.,-2.],), ([3.,0.,-4.],[4.,0.,-2.])])
+def test_scene_rejects_occupied_robot_before_commit_without_live_tf_change(tmp_path, positions):
+    backend, candidate=scene_backend(tmp_path,positions)
+    old_world,old_description=backend.fcl_world,backend.urdf_string
+    with pytest.raises(ValueError,match='planning sphere.*bathymetry_new'):
+        backend.scene_participant.prepare(candidate)
+    assert backend.fcl_world is old_world
+    assert backend.urdf_string == old_description
+    assert not backend.tf_buffer.can_transform('world','bathymetry_new',Time())
+
+
+def test_scene_rechecks_moved_robot_before_replacing_live_world(tmp_path):
+    backend,candidate=scene_backend(tmp_path,([3.,0.,-4.],))
+    staged=backend.scene_participant.prepare(candidate)
+    old=backend.fcl_world
+    pose=backend.robots[0]._pose_from_state_in_frame('world')
+    pose.position.x=4.
+    pose.position.z=-2.
+    with pytest.raises(ValueError,match='Scene rejected'):
+        backend.scene_participant.commit(staged)
+    assert backend.fcl_world is old
+    pose.position.x=3.
+    pose.position.z=-4.
+    backend.scene_participant.commit(staged)
+    assert backend.fcl_world is staged[0]
+    assert backend.tf_buffer.can_transform('world','bathymetry_new',Time())

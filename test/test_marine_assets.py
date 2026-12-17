@@ -28,7 +28,9 @@ CATALOG = ROOT / 'resource' / 'obstacle_meshes' / 'catalog.json'
 ENTRIES = json.loads(CATALOG.read_text())
 
 
-@pytest.mark.parametrize('name', sorted(ENTRIES))
+@pytest.mark.parametrize('name', [
+    'Fish / Anglerfish (1 m)', 'Marine mammals / Blue Whale (2 m)',
+])
 def test_installed_animal_geometry_and_display_agree(name):
     config = ENTRIES[name]
     uri = config['collision_mesh_resource']

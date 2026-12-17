@@ -2,9 +2,9 @@ from bringup.scene_runtime import robot_link_owners
 # fcl_world.py
 import numpy as np
 import fcl
-from bringup.collision_geometry import distance_with_nearest, collision_surface_mesh
+from bringup.collision_geometry import distance_with_nearest, collision_mesh_asset
 from typing import Dict, Tuple
-from simlab.utils.meshes import fcl_bvh_from_mesh, collect_env_meshes, environment_mesh_bounds, se3_from_rpy_xyz
+from simlab.utils.meshes import collect_env_meshes, environment_mesh_bounds
 
 class FCLWorld:
     """
@@ -74,20 +74,16 @@ class FCLWorld:
             xyz       = tuple(m["xyz"])
             rpy       = tuple(m["rpy"])
 
-            bvh, _, _ = fcl_bvh_from_mesh(path_abs, scale_vec, rpy, xyz)
-            obj = fcl.CollisionObject(bvh, fcl.Transform())
-
-            mesh = collision_surface_mesh(4, (), path_abs, tuple(scale_vec))
-            transform = se3_from_rpy_xyz(rpy, xyz)
-            vertices = np.asarray(mesh.vertices) @ transform[:3, :3].T + transform[:3, 3]
-            bounds = np.array([vertices.min(axis=0), vertices.max(axis=0)])
+            asset = collision_mesh_asset(path_abs, tuple(scale_vec), rpy, xyz)
+            obj = fcl.CollisionObject(asset.geometry, fcl.Transform())
             out.append({
                 "name":   m["link"],
                 "frame":  m["link"],
                 "owner": m.get("owner"),
                 "fcl_obj": obj,
-                "geom":   bvh,
-                "local_bounds": bounds,
+                "geom":   asset.geometry,
+                "local_bounds": asset.bounds,
+                "collision_asset": asset,
             })
         return out
 

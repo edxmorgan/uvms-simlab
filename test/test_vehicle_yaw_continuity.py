@@ -59,24 +59,6 @@ def test_vehicle_command_yaw_keeps_shortest_turn_when_direction_changes():
     assert robot._last_vehicle_cmd_yaw_step < 0.0
 
 
-def test_vehicle_path_heading_yaw_uses_ned_direction():
-    robot = Robot.__new__(Robot)
-
-    north_yaw = robot._yaw_from_ned_direction([1.0, 0.0, 0.0], fallback_yaw=1.0)
-    east_yaw = robot._yaw_from_ned_direction([0.0, 1.0, 0.0], fallback_yaw=0.0)
-
-    assert north_yaw == 0.0
-    assert east_yaw == np.pi / 2.0
-
-
-def test_vehicle_path_heading_yaw_holds_when_direction_is_too_small():
-    robot = Robot.__new__(Robot)
-
-    yaw = robot._yaw_from_ned_direction([0.001, 0.0, 0.0], fallback_yaw=1.25, speed_threshold=0.03)
-
-    assert yaw == 1.25
-
-
 def test_planner_yaw_only_quaternion_removes_transient_roll_pitch():
     quat_xyzw = R.from_euler("xyz", [0.2, -0.25, 1.1]).as_quat()
     quat_wxyz = [quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]]
@@ -90,36 +72,37 @@ def test_planner_yaw_only_quaternion_removes_transient_roll_pitch():
     assert abs(yaw - 1.1) < 1e-12
 
 
-def test_completed_translation_keeps_advancing_goal_heading_with_rate_limit():
-    from unittest.mock import Mock
-    from simlab.robot import ControlMode
-    from simlab.motion_planning.trajectory_generators.ruckig import RuckigVehicleTrajectoryGenerator
-    from ruckig import Result
-    r=Robot.__new__(Robot)
-    r.node=Mock();r.prefix='robot_1_';r.sim_reset_hold=False;r.task_based_controller=False
-    r.control_mode=ControlMode.PLANNER;r.get_state=lambda:{'status':'active'}
-    r.world_frame='world';r.ned_pose=[0.]*6;r.pose_command=[0.]*6
-    r.final_goal_map_ned_6=np.array([.001,0,0,0,0,1.2])
-    r.planner=Mock();r.planner.planned_result={'is_success':True,'xyz':[[0.,0.,0.],[.001,0.,0.]],'quat_wxyz':[[1.,0.,0.,0.]]*2}
-    r.compute_errors=lambda:(None,None,None,np.zeros(3),None)
-    r.pos_blend_threshold=.5;r.trajectory_sample_period=.02;r.max_yaw_command_rate=.3
-    r.vehicle_path_yaw_mode='goal';r._last_vehicle_cmd_yaw=None;r._last_vehicle_target_yaw=None
-    r.reference_pub=Mock();r.world_nwu_to_map_ned=lambda **kw:(np.array(kw['xyz_world_nwu']),np.array([0.,0.,1.2]))
-    r.world_nwu_vect6_to_map_ned_vect6=lambda x,**kw:x
-    r.vehicle_J=Mock();r.vehicle_J.return_value.full.return_value=np.eye(6)
-    r.to_body_velocity=lambda *args:np.zeros(6);r.to_body_acceleration=lambda *args:np.zeros(6);r.v_c=np.zeros(6)
-    r.vehicle_cart_traj=RuckigVehicleTrajectoryGenerator(Mock(),3,.02,100)
-    r.vehicle_cart_traj.start_from_path([0.]*3,np.array([[0.,0.,0.],[.001,0.,0.]]),[.5]*3,[.2]*3,[1.]*3)
-    commands=[];at_finish=None
-    for _ in range(300):
-        r.com_trajectory_sampler_callback();commands.append(r.pose_command[5])
-        if at_finish is None and not r.vehicle_cart_traj.active:at_finish=r.pose_command[5]
-    assert at_finish is not None and at_finish<1.2-.1
-    assert abs(commands[-1]-1.2)<1e-9
-    assert np.max(np.abs(np.diff(commands)))<=.3*.02+1e-10
-    # An error/cancellation must not be interpreted as successful completion.
-    r.vehicle_cart_traj.last_result=Result.Error;r.final_goal_map_ned_6[5]=2.
-    r.com_trajectory_sampler_callback();assert r.pose_command[5]==commands[-1]
+def test_planned_goal_turn_crosses_pi_on_shortest_arc_with_consistent_rates():
+    from simlab.motion_planning.trajectory_generators.vehicle_reference import (
+        calculate_vehicle_reference, VehicleReferenceTrajectory)
+    initial_yaw, goal_yaw = np.pi-.05, -np.pi+.05
+    positions = np.array([[0., 0., -1.], [0., 0., -1.]])
+    rotations = R.from_euler('z', [initial_yaw, goal_yaw]).as_quat()[:, [3, 0, 1, 2]]
+    path = np.column_stack((positions, rotations))
+    settings = dict(current_position=positions[0].tolist(), target_position=positions[-1].tolist(),
+        intermediate_positions=[], current_velocity=[0.]*3, current_acceleration=[0.]*3,
+        target_velocity=[0.]*3, target_acceleration=[0.]*3,
+        max_velocity=[.15]*3, max_acceleration=[.2]*3, max_jerk=[1.]*3)
+    angular_limits = dict(velocity=[.3]*3, acceleration=[.2]*3, jerk=[1.]*3)
+    trajectory = VehicleReferenceTrajectory(calculate_vehicle_reference(settings, path, 'goal', angular_limits, horizontal_resolution_m=.01))
+    times = np.linspace(0., trajectory.duration, 101)
+    samples = [trajectory.sample(t) for t in times]
+    yaw = np.unwrap([R.from_quat(sample.vehicle_pose[[4, 5, 6, 3]]).as_euler('xyz')[2]
+                     for sample in samples])
+    np.testing.assert_allclose(yaw[-1]-yaw[0], .1, atol=1e-12)
+    assert np.all(np.diff(yaw) >= -1e-12)
+    assert max(abs(sample.body_velocity[5]) for sample in samples) > .01
+    assert max(abs(sample.body_velocity[5]) for sample in samples) <= .3+1e-12
+    for t in times[1:-1:7]:
+        h = 1e-5
+        a, b, c = [trajectory.sample(t+offset) for offset in (-h, 0., h)]
+        angular_rate = (R.from_quat(a.vehicle_pose[[4, 5, 6, 3]]).inv()
+                        * R.from_quat(c.vehicle_pose[[4, 5, 6, 3]])).as_rotvec()/(2*h)*[1., -1., -1.]
+        np.testing.assert_allclose(b.body_velocity[3:], angular_rate, atol=1e-9)
+        np.testing.assert_allclose(b.body_acceleration,
+            (c.body_velocity-a.body_velocity)/(2*h), atol=1e-9)
+    np.testing.assert_allclose(samples[-1].body_velocity, 0., atol=1e-12)
+    np.testing.assert_allclose(samples[-1].body_acceleration, 0., atol=1e-12)
 
 
 def test_waypoint_completion_uses_measured_yaw_and_speed_not_blend():
@@ -173,7 +156,7 @@ def test_waypoint_inside_tolerance_does_not_skip_unfinished_translation():
     mission=VehicleWaypointMission('robot_1_');mission.add_waypoint(Pose());mission.start();mission.mark_planning()
     robot=NS(k_robot=0,prefix='robot_1_',
         control_mode=ControlMode.PLANNER,sim_reset_hold=False,planner_action_client=NS(busy=False),
-        vehicle_cart_traj=NS(active=True,last_result=Result.Working),abrupt_planner_stop=Mock(),
+        vehicle_cart_traj=NS(active=True,last_result=Result.Working),stop_vehicle_plan_with_feedback_hold=Mock(),
         final_goal_map_ned_6=np.zeros(6),_accept_planner_results=True,
         planner=NS(planned_result={'is_success':True}),hold_current_state_with_feedback=Mock())
     backend=NS(robots=[robot],vehicle_waypoint_missions={0:mission},node=Mock(),
@@ -187,7 +170,7 @@ def test_waypoint_inside_tolerance_does_not_skip_unfinished_translation():
     backend._has_robot_reached_vehicle_waypoint=lambda *a,**kw:(False,None)
     B.vehicle_waypoint_execution_callback(backend)
     assert not mission.executing
-    robot.abrupt_planner_stop.assert_called_once()
+    robot.stop_vehicle_plan_with_feedback_hold.assert_called_once()
 
 
 def test_waypoint_metrics_require_valid_velocity_and_orientation():
@@ -212,8 +195,8 @@ def test_pid_task_endpoint_uses_nearest_equivalent_heading():
     """Actual PID must not unwind accumulated waypoint turns for an IK endpoint."""
     import casadi as ca
     from pathlib import Path
-    from simlab.uvms_parameters import select_robot_params
-    _, params = select_robot_params('robot_1_')
+    from simlab.controller_profiles import select_controller_defaults
+    _, params = select_controller_defaults('robot_1_')
     pid = ca.Function.load(str(Path(__file__).parents[1] /
         'resource/model_functions/vehicle/uv_reg_pid_controller.casadi'))
     robot = Robot.__new__(Robot)
@@ -223,5 +206,6 @@ def test_pid_task_endpoint_uses_nearest_equivalent_heading():
         target = np.zeros(6)
         target[5] = robot.normalize_angle(.3, state[5])
         output = pid(params.model_params, np.ones(6), np.zeros(6), np.zeros(6),
-                     np.zeros(6), state, target, np.zeros(6), .01)
+                     np.zeros(6), state, target, np.zeros(6), .01,
+                     params.i_limit, params.u_min, params.u_max)
         np.testing.assert_allclose(float(output[0][5]), .1, atol=1e-12)

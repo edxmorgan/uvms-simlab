@@ -5,7 +5,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from rclpy.node import Node
+from geometry_msgs.msg import Pose
 from simlab.msg import ReferenceTargets
+from simlab.reference_runtime import stamp_message
 
 
 @dataclass
@@ -35,6 +37,21 @@ class ReferenceTargetPublisher:
         self.world_frame = world_frame
         self.topics = topics or default_reference_topics(prefix)
         self.pub_targets = node.create_publisher(ReferenceTargets, self.topics.targets, queue_size)
+
+    def publish_issued(self, issued):
+        """Publish the committed snapshot without rereading mutable commands."""
+        if issued.command_stamp_ns is None:
+            raise ValueError('Issued reference has not been committed to actuator publication')
+        reference = issued.reference
+        pose = np.asarray(reference['world_pose'], dtype=float).reshape(7)
+        world_pose = Pose()
+        world_pose.position.x, world_pose.position.y, world_pose.position.z = map(float, pose[:3])
+        (world_pose.orientation.w, world_pose.orientation.x,
+         world_pose.orientation.y, world_pose.orientation.z) = map(float, pose[3:])
+        self.publish_targets(stamp_msg=stamp_message(issued.reference_stamp_ns),
+            world_pose=world_pose, target_ned_pose=reference['pose'],
+            target_body_vel=reference['body_vel'], target_body_acc=reference['body_acc'],
+            q_ref=reference['q'], dq_ref=reference['dq'], ddq_ref=reference['ddq'])
 
     def publish_targets(
         self, *, stamp_msg, world_pose, target_ned_pose,

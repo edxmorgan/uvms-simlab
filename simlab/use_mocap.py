@@ -7,31 +7,7 @@ from std_msgs.msg import Header
 from geometry_msgs.msg import PoseStamped, Pose, Point, Quaternion
 from nav_msgs.msg import Path
 from mocap4r2_msgs.msg import RigidBodies
-from rclpy.duration import Duration
-import numpy as np
-import tf2_ros
-from geometry_msgs.msg import TransformStamped
 from simlab.shutdown import shutdown_node, spin_until_shutdown
-
-def apply_transform(ps_in: PoseStamped, ts: TransformStamped, target_frame: str) -> PoseStamped:
-    # ts gives a transform that converts data in source into target
-    t = ts.transform.translation
-    q = ts.transform.rotation
-
-    # position'
-    p = np.array([ps_in.pose.position.x, ps_in.pose.position.y, ps_in.pose.position.z])
-    Rt = R.from_quat([q.x, q.y, q.z, q.w]).as_matrix()
-    p_out = Rt @ p + np.array([t.x, t.y, t.z])
-
-    # orientation'
-    q_out = quat_mul(q, ps_in.pose.orientation)
-
-    ps_out = PoseStamped()
-    ps_out.header.stamp = ps_in.header.stamp
-    ps_out.header.frame_id = target_frame
-    ps_out.pose.position.x, ps_out.pose.position.y, ps_out.pose.position.z = p_out.tolist()
-    ps_out.pose.orientation = q_out
-    return ps_out
 
 # multiply two quaternions (Hamilton product)
 def quat_mul(q1, q2):
@@ -80,18 +56,12 @@ class MocapPathBuilder(Node):
         self.declare_parameter('mocap_pose_topic', 'mocap_pose')
         self.declare_parameter('mocap_path_topic', 'mocap_path')
 
-        self.declare_parameter('map_mocap_pose_topic', 'map_mocap_pose')
-        self.declare_parameter('map_mocap_path_topic', 'map_mocap_path')
 
-        self.declare_parameter('robot_map', 'robot_1_map')
 
         self.mocap_frame_id = self.get_parameter('mocap_frame_id').get_parameter_value().string_value
         self.max_points = self.get_parameter('max_points').get_parameter_value().integer_value
         self.mocap_pose_topic = self.get_parameter('mocap_pose_topic').get_parameter_value().string_value
         self.mocap_path_topic = self.get_parameter('mocap_path_topic').get_parameter_value().string_value
-        self.map_pose_topic = self.get_parameter('map_mocap_pose_topic').get_parameter_value().string_value
-        self.map_path_topic = self.get_parameter('map_mocap_path_topic').get_parameter_value().string_value
-        self.robot_map = self.get_parameter('robot_map').get_parameter_value().string_value
 
         # Subscriber QoS for mocap
         sub_qos = QoSProfile(
@@ -116,15 +86,11 @@ class MocapPathBuilder(Node):
         self.mocap_pose_pub = self.create_publisher(PoseStamped, self.mocap_pose_topic, pose_pub_qos) # this is the ground truth pose in ENU
         self.mocap_path_pub = self.create_publisher(Path, self.mocap_path_topic, path_pub_qos)
 
-        self.map_pose_pub = self.create_publisher(PoseStamped, self.map_pose_topic, pose_pub_qos)
-        self.map_path_pub = self.create_publisher(Path, self.map_path_topic, path_pub_qos)
         
 
         self.mocap_path_msg = Path()
         self.mocap_path_msg.header = Header(frame_id=self.mocap_frame_id)
 
-        self.map_path_msg = Path()
-        self.map_path_msg.header = Header(frame_id=self.mocap_frame_id)
 
         self.subscription = self.create_subscription(
             RigidBodies, '/rigid_bodies', self.cb_rigid_bodies, sub_qos
@@ -132,10 +98,6 @@ class MocapPathBuilder(Node):
 
         # store the first valid pose, in ENU, as offset
         self.origin_offset = None
-
-        # TF2 buffer and listener
-        self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=10.0))
-        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
     def cb_rigid_bodies(self, msg: RigidBodies):
         if not msg.rigidbodies:
@@ -174,33 +136,8 @@ class MocapPathBuilder(Node):
 
         self.mocap_path_pub.publish(self.mocap_path_msg)
 
-        # try:
-        #     ts = self.tf_buffer.lookup_transform(
-        #         target_frame=self.mocap_frame_id,
-        #         source_frame=self.robot_map,
-        #         time=rclpy.time.Time(),
-        #         timeout=Duration(seconds=0.1),
-        #     )
-        #     # self.get_logger().info(f'TF {self.mocap_frame_id} <- {self.robot_map}: {ts.transform}')
-        #     # transform pose into map
-        #     ps_map = apply_transform(ps_mocap, ts, self.mocap_frame_id)
 
-        #     # publish pose in map
-        #     self.map_pose_pub.publish(ps_map)
 
-        #     # append to path in map
-        #     self.map_path_msg.header.stamp = msg.header.stamp
-        #     self.map_path_msg.header.frame_id = self.mocap_frame_id
-        #     self.map_path_msg.poses.append(ps_map)
-        #     if self.max_points > 0 and len(self.map_path_msg.poses) > self.max_points:
-        #         del self.map_path_msg.poses[0:len(self.map_path_msg.poses) - self.max_points]
-        #     self.map_path_pub.publish(self.map_path_msg)
-
-        # except TransformException as ex:
-        #     self.get_logger().warn(f'Waiting for TF {self.mocap_frame_id} <- {self.robot_map}: {ex}')
-        #     return
-        
-        
 def main():
     rclpy.init()
     node = MocapPathBuilder()

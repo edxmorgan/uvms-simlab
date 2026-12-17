@@ -30,7 +30,8 @@ def main(argv=None):
         goal = RunDisturbance.Goal(space=a.space, wrench_frame=a.wrench_frame, dofs=a.dof, amplitudes=[c.amplitude for c in a.channels],
             waveforms=[c.waveform for c in a.channels], phases_deg=[c.phase_deg for c in a.channels],
             delays_s=[c.delay_s for c in a.channels], frequency_hz=a.frequency,
-            end_frequency_hz=a.end_frequency or 0., cycles=a.cycles, seed=a.seed, correlation_time_s=a.correlation_time)
+            end_frequency_hz=a.end_frequency or 0., cycles=a.cycles, seed=a.seed, correlation_time_s=a.correlation_time,
+            execution_synchronized=a.synchronize_execution, execution_id=a.execution_id)
         if not a.no_plot:
             # Reconfigure the read-only viewer for this robot, or start it once.
             viewer = node.create_client(SetParametersAtomically,
@@ -68,7 +69,7 @@ def main(argv=None):
         if not handle.accepted:
             raise RuntimeError('Run rejected: check receiver availability, ownership and configuration')
         if a.space == 'task' and not a.no_plot:
-            print('Plots show mapped vehicle/arm loads and their EKF estimates, not a tool-wrench estimate.', flush=True)
+            print('Plots show requested tool wrench and the equivalent wrench inferred from EKF feedback.', flush=True)
         print('Disturbance run accepted. Ctrl+C cancels; closing the plot does not.', flush=True)
         result_future = handle.get_result_async()
         while rclpy.ok() and not result_future.done():

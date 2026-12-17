@@ -15,6 +15,10 @@ uint32 cycles
 uint32 seed
 # Correlated Gaussian e-folding time in seconds; amplitude is stationary std dev.
 float64 correlation_time_s 2.0
+# Opt-in experiment mode: acquire and prime both receivers while paused after
+# reset. Waveform time starts at that shared dynamics origin, with no prelude.
+bool execution_synchronized false
+string execution_id
 ---
 bool success
 string message

@@ -28,10 +28,10 @@ class IKStatus(Enum):
 @dataclass(frozen=True)
 class ManipulatorIKRequest:
     target_position: ArrayLike
-    q: ArrayLike | None = None
-    lower: ArrayLike | None = None
-    upper: ArrayLike | None = None
-    tip: ArrayLike | None = None
+    q: ArrayLike
+    lower: ArrayLike
+    upper: ArrayLike
+    tip: ArrayLike
     position_tolerance: float = .001
 
 
@@ -49,6 +49,10 @@ class WholeBodyIKRequest:
     orientation_tolerance: float = .05
     base_align_weight: float = 0.
     vehicle_bounds: ArrayLike | None = None
+    vehicle_heading: ArrayLike | None = None
+    max_vehicle_tilt: float | None = None
+    motion_scales: ArrayLike | None = None
+    motion_weights: ArrayLike | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,19 @@ def finite_vector(value, size, name):
     return vector.copy()
 
 
+def horizontal_heading(value):
+    """World XYZ direction to a unit XY heading; vertical has no azimuth."""
+    if value is None:
+        return None
+    direction = finite_vector(value, 3, 'vehicle heading')
+    magnitude = np.linalg.norm(direction)
+    if magnitude == 0:
+        raise ValueError('Vehicle heading direction must be nonzero')
+    horizontal = direction[:2] / magnitude
+    norm = np.linalg.norm(horizontal)
+    return None if norm <= 1e-8 else horizontal / norm
+
+
 def vehicle_position_bounds(value):
     bounds = np.asarray(value, dtype=float)
     if bounds.shape != (3, 2) or not np.isfinite(bounds).all() or np.any(bounds[:, 0] >= bounds[:, 1]):
@@ -81,6 +98,7 @@ def vehicle_position_bounds(value):
 
 
 def validate_pose_request(request):
+    horizontal_heading(request.vehicle_heading)
     if request.vehicle_bounds is not None:
         vehicle_position_bounds(request.vehicle_bounds)
     for name, size in (('q', 4), ('world_pose', 6), ('target_position', 3),
@@ -117,7 +135,15 @@ def validate_pose_endpoint(request, vehicle_pose, joints, fk):
                 Rotation.from_quat(actual[[4, 5, 6, 3]])).magnitude())
     if pe > request.position_tolerance or oe > request.orientation_tolerance:
         raise ValueError(f'Endpoint error {pe:.4f} m, {np.degrees(oe):.2f} deg')
-    return dict(position_error_m=pe, orientation_error_rad=oe)
+    heading = horizontal_heading(request.vehicle_heading)
+    if heading is not None:
+        forward = Rotation.from_euler('xyz', pose[3:]).as_matrix()[:2, 0]
+        if np.linalg.norm(forward) <= 1e-8 or np.dot(forward, heading) <= 0:
+            raise ValueError('Vehicle does not face the requested heading')
+        error = np.arctan2(heading[0]*forward[1]-heading[1]*forward[0], np.dot(heading, forward))
+        if abs(error) > 1e-5:
+            raise ValueError('Vehicle heading does not meet the requested azimuth')
+    return dict(position_error_m=pe, orientation_error_rad=oe, tool_pose_world_xyz_quat_wxyz=actual.tolist())
 
 
 class IKTemplate(ABC):
@@ -131,33 +157,10 @@ class IKTemplate(ABC):
 
 class ManipulatorIKTemplate(IKTemplate):
     capability = IKCapability.MANIPULATOR_POSITION
-    task = capability.value  # Compatibility for existing Python callers.
-
-    def solve_request(self, request):
-        if not isinstance(request, ManipulatorIKRequest):
-            return IKResult(IKStatus.INVALID_INPUT, message='Expected arm-base position request')
-        try:
-            target = finite_vector(request.target_position, 3, 'target position')
-        except (ValueError, TypeError) as error:
-            return IKResult(IKStatus.INVALID_INPUT, message=str(error))
-        start = time.monotonic()
-        try:
-            joints = finite_vector(self.solve(target), 4, 'joint solution')
-            return IKResult(IKStatus.SUCCESS, joints=tuple(joints),
-                            guarantees=frozenset({'finite_solution'}),
-                            diagnostics={'task': self.task, 'elapsed_seconds': time.monotonic()-start})
-        except (ValueError, RuntimeError) as error:
-            return IKResult(IKStatus.FAILED, message=str(error),
-                            diagnostics={'elapsed_seconds': time.monotonic()-start})
-
-    @abstractmethod
-    def solve(self, target_position):
-        """Existing analytic evaluator; no orientation or endpoint guarantee."""
 
 
 class WholeBodyIKTemplate(IKTemplate):
     capability = IKCapability.WHOLE_BODY_POSE
-    task = capability.value
 
     def solve_request(self, request):
         if not isinstance(request, WholeBodyIKRequest):
@@ -166,6 +169,7 @@ class WholeBodyIKTemplate(IKTemplate):
             validate_pose_request(request)
         except (ValueError, TypeError) as error:
             return IKResult(IKStatus.INVALID_INPUT, message=str(error))
+        self.last_report = {}
         start = time.monotonic()
         try:
             pose, joints = self.solve(
@@ -173,18 +177,23 @@ class WholeBodyIKTemplate(IKTemplate):
                 request.base, request.tip, request.lower, request.upper,
                 request.position_tolerance, request.orientation_tolerance,
                 base_align_weight=request.base_align_weight,
+                vehicle_heading=request.vehicle_heading,
+                max_vehicle_tilt=request.max_vehicle_tilt,
+                motion_scales=request.motion_scales, motion_weights=request.motion_weights,
                 **({"vehicle_bounds": request.vehicle_bounds} if request.vehicle_bounds is not None else {}))
-            errors = validate_pose_endpoint(request, pose, joints, self.fk)
+            errors = dict(self.last_report)
+            errors.update(validate_pose_endpoint(request, pose, joints, self.fk))
             errors['elapsed_seconds'] = time.monotonic()-start
             return IKResult(IKStatus.SUCCESS, joints=tuple(joints), vehicle_pose=tuple(pose),
                             guarantees=frozenset({'finite_solution', 'joint_limits', 'endpoint_pose'}),
                             diagnostics=errors)
         except (ValueError, RuntimeError) as error:
             return IKResult(IKStatus.FAILED, message=str(error),
-                            diagnostics={'elapsed_seconds': time.monotonic()-start})
+                            diagnostics=dict(self.last_report, elapsed_seconds=time.monotonic()-start))
 
     @abstractmethod
     def solve(self, q, world_pose, target_position, target_rotation, base, tip,
               lower, upper, position_tolerance=.01, orientation_tolerance=.05,
-              base_align_weight=0.):
+              base_align_weight=0., vehicle_heading=None, max_vehicle_tilt=None,
+              motion_scales=None, motion_weights=None):
         """Numerical evaluator; provide fk for independent endpoint validation."""

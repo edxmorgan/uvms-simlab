@@ -1,0 +1,11 @@
+string robot_prefix
+string scene_revision
+float64 time_limit
+string solver_name
+string request_json
+---
+bool success
+string result_json
+string message
+---
+string stage

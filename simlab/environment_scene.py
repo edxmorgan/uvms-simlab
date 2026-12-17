@@ -3,6 +3,7 @@ import numpy as np
 import rclpy
 from bringup.scene_runtime import SceneParticipant, seed_environment_tf
 from simlab.fcl_checker import FCLWorld
+from simlab.planner_world import PlannerWorld, DEFAULT_BOUNDARY_TRACKING_TOLERANCE_M
 from simlab.utils.meshes import collect_env_meshes
 
 
@@ -11,6 +12,22 @@ def prepare_world(node, owner, description, tf_buffer):
     world = FCLWorld(description, world_frame=owner.world_frame, vehicle_radius=current.vehicle_radius)
     seed_environment_tf(tf_buffer, description, node)
     return world, description
+
+
+def require_clear_robot_positions(backend, world):
+    """Check occupied world positions with the same sphere query as navigation."""
+    planning_world = PlannerWorld(fcl_world=world)
+    for robot in backend.robots:
+        pose = robot._pose_from_state_in_frame(backend.world_frame)
+        if pose is None:
+            raise ValueError(f'Scene rejected: {robot.prefix} world pose unavailable')
+        xyz = [pose.position.x, pose.position.y, pose.position.z]
+        reason = planning_world.invalid_position_reason(
+            xyz, bounds_tolerance=DEFAULT_BOUNDARY_TRACKING_TOLERANCE_M)
+        if reason:
+            raise ValueError(f'Scene rejected: {robot.prefix} at xyz={xyz}: {reason}. '
+                             'Current scene retained; reselect it to release the scene hold, then move '
+                             'to a clear pose before switching')
 
 
 def attach_backend(backend):
@@ -49,15 +66,29 @@ def attach_backend(backend):
                 robot.planner.planned_result = None
                 stamp = node.get_clock().now().to_msg()
                 robot.planner.clear_path(stamp, robot.world_frame)
-                robot.planner.clear_target(stamp, robot.world_frame)
+            references = getattr(robot, 'reference_markers', None)
+            if references is not None:
+                references.clear(node.get_clock().now().to_msg())
             robot.hold_current_state_with_feedback()
             robot.pose_command = np.asarray(robot.get_state()['pose'], dtype=float).tolist()
     def prepare(description):
-        # Only build detached geometry on the worker. Live TF and controller
-        # state are changed by commit/verify in the normal callback context.
-        return FCLWorld(description, world_frame=backend.world_frame,
-                        vehicle_radius=backend.fcl_world.vehicle_radius), description
+        # Stage geometry and environment TF privately. The old world and live
+        # TF remain untouched if occupied robot positions reject the candidate.
+        world = FCLWorld(description, world_frame=backend.world_frame,
+                         vehicle_radius=backend.fcl_world.vehicle_radius)
+        if backend.robots:
+            from tf2_ros import Buffer
+            staged_tf = Buffer()
+            seed_environment_tf(staged_tf, description, node)
+            world.update_from_tf(staged_tf, rclpy.time.Time())
+            missing = set(world.missing_frames) & {body['frame'] for body in world.bodies_env}
+            if missing:
+                raise ValueError('Scene environment TF unavailable: ' + ', '.join(sorted(missing)))
+            require_clear_robot_positions(backend, world)
+        return world, description
     def commit(staged):
+        # Recheck feedback after preparation, before replacing any live state.
+        require_clear_robot_positions(backend, staged[0])
         backend.fcl_world, backend.urdf_string = staged
         seed_environment_tf(backend.tf_buffer, backend.urdf_string, node)
         publish_grid()
@@ -80,6 +111,7 @@ def attach_planner(node):
             return prepare_world(node, node, description, node.tf_buffer)
     def commit(staged):
         with node._scene_execution_lock:
+            node.planning_engine.replace_scene(staged[1], staged[0])
             node.fcl_world = staged[0]
             node.planner_world.fcl_world = node.fcl_world
             node.env_bounds = tuple(float(v) for v in node.fcl_world.env_xyz_bounds)

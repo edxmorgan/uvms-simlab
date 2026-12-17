@@ -19,10 +19,11 @@ from geometry_msgs.msg import WrenchStamped, Point
 from builtin_interfaces.msg import Time
 from visualization_msgs.msg import Marker, MarkerArray
 from rviz_2d_overlay_msgs.msg import OverlayText
+from simlab.disturbance_feedback import disturbance_state, disturbance_component, VEHICLE_COMPONENTS
 
 
 AXES = ('e', 'd', 'c', 'b', 'a')
-COMPONENTS = ('force.x', 'force.y', 'force.z', 'torque.x', 'torque.y', 'torque.z')
+COMPONENTS = VEHICLE_COMPONENTS
 
 
 def joint_geometry(description, prefix):
@@ -58,21 +59,6 @@ def vehicle_wrench(values):
 def finite_values(row, keys):
     values = [row.get(k, math.nan) for k in keys]
     return values if all(math.isfinite(v) for v in values) else None
-
-
-def arm_estimate(row, axis):
-    if axis == 'a':
-        return None, 'not estimated'
-    if row.get('estimator_valid') != 1.:
-        return None, 'unavailable'
-    if row.get(f'estimator_joint_locked.{axis}') == 1.:
-        return None, 'locked / unobservable'
-    if row.get(f'estimator_joint_at_limit.{axis}') == 1.:
-        return None, 'joint stop / unobservable'
-    if row.get(f'estimator_disturbance_observable.{axis}') != 1.:
-        return None, 'unobservable'
-    values = finite_values(row, [f'estimated_disturbance.torque.{axis}'])
-    return (values[0], '') if values else (None, 'unavailable')
 
 
 def arm_effort_markers(frame, stamp, kind, axis, value, source):
@@ -197,12 +183,11 @@ class EffortVisualization(Node):
         table = []
         for p in self.prefixes:
             vehicle = rows.get(f'{p}IOs', {})
+            vehicle_estimate = disturbance_state(vehicle, stamp) if stamp is not None else None
             vehicle_values = {}
             for source in ('command', 'estimated_disturbance'):
-                keys = COMPONENTS if source == 'command' else tuple('estimated_disturbance.' + k for k in COMPONENTS)
-                values = finite_values(vehicle, keys)
-                if source != 'command' and vehicle.get('estimator_valid') != 1.:
-                    values = None
+                values = (finite_values(vehicle, COMPONENTS) if source == 'command' else
+                          list(vehicle_estimate['mean']) if vehicle_estimate and vehicle_estimate['valid'] else None)
                 vehicle_values[source] = values
                 self.emit(p, 'vehicle', source, f'{p}base_link',
                           vehicle_wrench(values) if values is not None else None, stamp)
@@ -215,10 +200,12 @@ class EffortVisualization(Node):
                 unit = 'N' if i < 3 else 'Nm'
                 vehicle_table.append(f'{dof:<7}{unit:<6}{cmd_text:>13}  {est_text:>27}')
             arm_table = [f'{"Joint":<7}{"Unit":<6}{"Motor effort":>13}  {"External disturbance (EKF)":>27}']
-            arm = rows.get(f'{p}_arm_IOs', {})
+            arm = disturbance_state(rows.get(f'{p}_arm_IOs', {}), stamp, arm=True) if stamp is not None else None
             for axis, (frame, kind, vector) in self.geometry[p].items():
                 command = finite_values(rows.get(f'{p}_axis_{axis}', {}), ['effort'])
-                estimate, status = arm_estimate(arm, axis)
+                estimate, _, status = (disturbance_component(arm, 'edcb'.index(axis))
+                                       if axis != 'a' else (math.nan, math.nan, 'not estimated'))
+                estimate = estimate if math.isfinite(estimate) else None
                 self.emit(p, axis, 'command', frame,
                           joint_wrench(command[0], kind, vector) if command else None, stamp)
                 if axis != 'a':
@@ -226,8 +213,7 @@ class EffortVisualization(Node):
                               joint_wrench(estimate, kind, vector) if estimate is not None else None, stamp)
                 unit = 'N' if kind == 'prismatic' else 'Nm'
                 cmd_text = f'{command[0]:+.3f}' if command else 'unavailable'
-                reason = {'locked': 'joint locked', 'at limit': 'joint at limit'}.get(status, status)
-                est_text = f'{estimate:+.3f}' if estimate is not None else f'Unavailable: {reason}'
+                est_text = f'{estimate:+.3f}' if estimate is not None else f'Unavailable: {status}'
                 row = f'{axis:<7}{unit:<6}{cmd_text:>13}'
                 if axis != 'a':
                     row += f'  {est_text:>27}'

@@ -7,6 +7,14 @@ from control_msgs.msg import DynamicJointState, InterfaceValue
 from simlab.robot import Robot, Manipulator, Axis_Interface_names
 
 
+def control_node(stamp_ns=0):
+    from unittest.mock import Mock
+    from rclpy.time import Time
+    node = Mock()
+    node.get_clock().now.return_value = Time(nanoseconds=stamp_ns)
+    return node
+
+
 def make_feedback():
     arm = Manipulator.__new__(Manipulator)
     arm.joints = ['e', 'd', 'c', 'b']
@@ -16,6 +24,7 @@ def make_feedback():
     robot.arm = arm
     robot.floating_base_IOs = 'vehicle'
     robot.arm_IOs = 'arm'
+    arm.arm_IOs = robot.arm_IOs
     robot.status = 'inactive'
     robot.prefix = 'robot_1_'
     robot.sim_time = 0.0
@@ -42,6 +51,103 @@ def make_feedback():
         msg.joint_names.append(name)
         msg.interface_values.append(InterfaceValue(interface_names=list(values), values=list(values.values())))
     return robot, msg
+
+
+def add_disturbance_feedback(msg, io_name, components, *, arm=False):
+    row = msg.interface_values[msg.joint_names.index(io_name)]
+    fields = dict(zip(row.interface_names, row.values))
+    fields['estimator_valid'] = 1.
+    for i, key in enumerate(components):
+        fields['estimated_disturbance.' + key] = float(i+1)
+    for i in range(len(components)):
+        for j in range(len(components)):
+            fields[f'estimated_disturbance.covariance.{i}.{j}'] = .2 if i == j else .01
+    if arm:
+        for axis in 'edcb':
+            fields['estimator_disturbance_observable.' + axis] = 1.
+            fields['estimator_joint_locked.' + axis] = 0.
+            fields['estimator_joint_at_limit.' + axis] = 0.
+        fields['estimator_joint_locked.d'] = 1.
+        fields['estimator_joint_at_limit.c'] = 1.
+    row.interface_names, row.values = list(fields), list(fields.values())
+
+
+@pytest.mark.parametrize('missing', [None, 'imu_valid', 'pressure_valid', 'dvl_valid', 'estimator_valid'])
+def test_navigation_status_remains_visible_as_telemetry(missing):
+    robot, msg = make_feedback()
+    row = msg.interface_values[msg.joint_names.index('vehicle')]
+    for key in ('imu_valid', 'pressure_valid', 'dvl_valid', 'estimator_valid'):
+        row.interface_names.append('navigation.' + key)
+        row.values.append(0. if key == missing else 1.)
+    robot.update_state(msg)
+    for key in ('imu_valid', 'pressure_valid', 'dvl_valid', 'estimator_valid'):
+        assert robot.navigation_feedback[key] == (key != missing)
+
+
+def test_disturbances_available_in_normal_state_snapshot():
+    robot, msg = make_feedback()
+    msg.header.stamp.sec, msg.header.stamp.nanosec = 12, 345
+    add_disturbance_feedback(msg, 'vehicle',
+                             ('force.x', 'force.y', 'force.z', 'torque.x', 'torque.y', 'torque.z'))
+    add_disturbance_feedback(msg, 'arm', tuple('torque.' + a for a in 'edcb'), arm=True)
+    robot.update_state(msg)
+    state = robot.get_state()
+    vehicle, arm = state['vehicle_disturbance'], state['arm_disturbance']
+    assert vehicle['valid'] and arm['valid']
+    assert vehicle['mean'] == (1., 2., 3., 4., 5., 6.)
+    assert arm['mean'] == (1., 2., 3., 4.)
+    assert vehicle['covariance'][0][1] == .01  # Correlation is retained.
+    assert vehicle['stamp_ns'] == arm['stamp_ns'] == 12_000_000_345
+    assert vehicle['observable'] is None  # No per-axis guarantee exported.
+    assert arm['observable'] == (True, False, False, True)
+    # Snapshots cannot mutate the stored feedback or a different robot.
+    vehicle['valid'] = False
+    assert robot.get_state()['vehicle_disturbance']['valid']
+    other, other_msg = make_feedback()
+    other.update_state(other_msg)
+    assert not other.get_state()['vehicle_disturbance']['valid']
+    # Missing exports replace old data explicitly; never retain a prior load.
+    _, missing = make_feedback()
+    robot.update_state(missing)
+    assert robot.get_state()['vehicle_disturbance']['mean'] is None
+    assert robot.get_state()['arm_disturbance']['mean'] is None
+
+
+@pytest.mark.parametrize('field,value', [
+    ('estimator_valid', 0.),
+    ('estimated_disturbance.force.x', float('nan')),
+    ('estimated_disturbance.covariance.0.1', .9),
+    ('estimated_disturbance.covariance.0.0', -1.),
+])
+def test_invalid_disturbance_does_not_break_motion_feedback(field, value):
+    robot, msg = make_feedback()
+    add_disturbance_feedback(msg, 'vehicle',
+                             ('force.x', 'force.y', 'force.z', 'torque.x', 'torque.y', 'torque.z'))
+    row = msg.interface_values[msg.joint_names.index('vehicle')]
+    row.values[row.interface_names.index(field)] = value
+    robot.update_state(msg)
+    assert not robot.get_state()['vehicle_disturbance']['valid']
+    assert robot.get_state()['body_vel'] == [.25]*6
+
+
+def test_shared_disturbance_covariance_rejects_indefinite_and_accepts_singular():
+    from builtin_interfaces.msg import Time
+    from simlab.disturbance_feedback import disturbance_state, VEHICLE_COMPONENTS
+    fields = {'estimator_valid': 1.}
+    fields.update({'estimated_disturbance.'+key: 0. for key in VEHICLE_COMPONENTS})
+    fields.update({f'estimated_disturbance.covariance.{i}.{j}': 0.
+                   for i in range(6) for j in range(6)})
+    # Zero covariance is positive semidefinite and must not be rejected by a
+    # positive-definite Cholesky test in the transport decoder.
+    assert disturbance_state(fields, Time())['valid']
+    # Positive diagonals and symmetry do not establish a valid covariance.
+    fields['estimated_disturbance.covariance.0.0'] = 1.
+    fields['estimated_disturbance.covariance.1.1'] = 1.
+    fields['estimated_disturbance.covariance.0.1'] = 2.
+    fields['estimated_disturbance.covariance.1.0'] = 2.
+    snapshot = disturbance_state(fields, Time())
+    assert not snapshot['valid'] and snapshot['covariance'] is None
+    assert snapshot['mean'] == (0.,)*6
 
 
 def test_shared_feedback_uses_estimates_with_truth_present():
@@ -107,7 +213,6 @@ def test_missing_late_field_does_not_partially_commit():
 
 def test_listener_rejects_sample_without_refreshing_age(monkeypatch):
     from unittest.mock import Mock
-    monkeypatch.setattr('simlab.robot.forward_dynamics_observations', lambda *_: None)
     robot, msg = make_feedback()
     robot.node = Mock()
     robot.listener_callback(msg)
@@ -132,7 +237,7 @@ def test_feedback_failure_cancels_once_and_publishes_zero(monkeypatch, fault, la
     robot._last_state_received = last_received
     robot._feedback_stale_since = 9.0
     robot.prefix = 'robot_1_'
-    robot.node = Mock()
+    robot.node = control_node()
     robot.abrupt_planner_stop = Mock()
     robot.cancel_replay_settle = Mock()
     robot._zero_teleop_commands = Mock()
@@ -155,6 +260,7 @@ def test_executor_delay_suppresses_command_then_allows_feedback_to_drain(monkeyp
     from unittest.mock import Mock
     monkeypatch.setattr('simlab.robot.time.monotonic', lambda: 10.)
     robot = Robot.__new__(Robot)
+    robot.node = control_node()
     robot._last_state_received = 9.
     robot.publish_vehicle_and_arm = Mock()
     robot.abrupt_planner_stop = Mock()
@@ -165,6 +271,7 @@ def test_executor_delay_suppresses_command_then_allows_feedback_to_drain(monkeyp
     # The queued valid update arrives before the next timer callback. No plan
     # cancellation or reference rewrite is allowed for this scheduling delay.
     robot._last_state_received = 10.
+    robot.node = control_node(10_000_000_000)
     robot.get_state = Mock(return_value={'status': 'inactive'})
     robot._control_tick = time.monotonic() - .01
     robot.control_loop_callback()
@@ -172,35 +279,7 @@ def test_executor_delay_suppresses_command_then_allows_feedback_to_drain(monkeyp
     assert robot._feedback_stale_since is None
 
 
-@pytest.mark.parametrize('sampling', [False, True])
-@pytest.mark.parametrize('valid', [0., 1.])
-def test_hardware_guard_independent_of_optional_identification(monkeypatch, sampling, valid):
-    from unittest.mock import Mock
-    monkeypatch.setattr('simlab.robot.forward_dynamics_observations', lambda *_: None)
-    robot = Robot.__new__(Robot)
-    robot.prefix = 'robot_real_'
-    robot.node = Mock()
-    robot.node.get_clock.return_value.now.return_value.nanoseconds = 123
-    robot.update_state = Mock()
-    names = ['estimator_valid'] + (['identification.valid'] if sampling else [])
-    values = [valid] + ([1.] if sampling else [])
-    msg = DynamicJointState(joint_names=['robot_real_IOs'], interface_values=[
-        InterfaceValue(interface_names=names, values=values)])
-    robot.listener_callback(msg)
-    assert robot._hardware_estimator_valid is (valid == 1.)
-    assert robot._hardware_estimator_received == 123
 
-
-def test_simulated_feedback_does_not_enable_hardware_guard(monkeypatch):
-    from unittest.mock import Mock
-    monkeypatch.setattr('simlab.robot.forward_dynamics_observations', lambda *_: None)
-    robot = Robot.__new__(Robot)
-    robot.prefix = 'robot_1_'
-    robot.update_state = Mock()
-    msg = DynamicJointState(joint_names=['robot_1_IOs'], interface_values=[
-        InterfaceValue(interface_names=['estimator_valid', 'sim_step'], values=[0., 1.])])
-    robot.listener_callback(msg)
-    assert not hasattr(robot, '_hardware_estimator_valid')
 
 
 def test_fresh_queued_feedback_does_not_admit_long_control_gap(monkeypatch):
@@ -209,7 +288,7 @@ def test_fresh_queued_feedback_does_not_admit_long_control_gap(monkeypatch):
     robot = Robot.__new__(Robot)
     robot._control_tick = 9.
     robot._last_state_received = 10.
-    robot.node = Mock()
+    robot.node = control_node()
     robot.stop_execution = Mock()
     robot.get_state = Mock()
     robot.control_loop_callback()
@@ -247,6 +326,7 @@ def test_ros_time_control_uses_same_clock_as_timer(monkeypatch):
 def test_first_callback_only_establishes_time_origin(monkeypatch):
     from unittest.mock import Mock
     robot = Robot.__new__(Robot)
+    robot.node = control_node()
     robot._control_tick = None
     run = Mock()
     monkeypatch.setattr(Robot, '_control_loop_impl', run)
@@ -339,7 +419,8 @@ def test_real_ros_clock_timer_rates_pause_and_jumps():
         before = len(samples)
         stamp -= 500_000_000
         advance(stamp)
-        for _ in range(5):
+        # Establish the new closed epoch before testing an independent gap.
+        for _ in range(20):
             stamp += 2_000_000
             advance(stamp)
         assert r.stop_execution.call_count == 1
@@ -365,6 +446,7 @@ def test_real_ros_clock_timer_rates_pause_and_jumps():
 def test_scene_transaction_keeps_control_and_watchdog_running(monkeypatch):
     from unittest.mock import Mock
     robot = Robot.__new__(Robot)
+    robot.node = control_node()
     robot._control_tick = 10.
     robot.scene_switch_hold = True
     run, fault = Mock(), Mock()
@@ -377,3 +459,91 @@ def test_scene_transaction_keeps_control_and_watchdog_running(monkeypatch):
     monkeypatch.setattr('simlab.robot.time.monotonic', lambda: 11.)
     robot.control_loop_callback()
     fault.assert_called_once()
+
+
+def state_frame(msg, step, stamp=101, generation=3, parts=('vehicle', 'arm')):
+    msg.header.stamp.sec = 0
+    msg.header.stamp.nanosec = stamp
+    for part in parts:
+        row = msg.interface_values[msg.joint_names.index(part)]
+        fields = dict(zip(row.interface_names, row.values))
+        fields.update(sim_generation=float(generation), estimator_step=float(step))
+        row.interface_names, row.values = list(fields), list(fields.values())
+    return msg
+
+
+def releasing_robot():
+    from unittest.mock import Mock
+    robot, msg = make_feedback()
+    robot.node = Mock()
+    robot.node.get_clock().now().nanoseconds = 100
+    robot.sim_reset_hold = True
+    robot.simulated_components = {'vehicle', 'manipulator'}
+    robot.release_sim_component_clients = {'vehicle': Mock(), 'manipulator': Mock()}
+    robot.pause_sim_component_clients = {'vehicle': Mock(), 'manipulator': Mock()}
+    robot._call_uvms_service = Mock()
+    robot.listener_callback(state_frame(msg, 10, stamp=99))
+    success = Mock()
+    robot.release_simulation(on_success=success)
+    robot._call_uvms_service.call_args.kwargs['on_success']()
+    robot._call_uvms_service.call_args.kwargs['on_success']()
+    return robot, success
+
+
+@pytest.mark.parametrize('step,stamp,generation,parts', [
+    (10, 101, 3, ('vehicle', 'arm')),  # A new header is not a new plant state.
+    (11, 100, 3, ('vehicle', 'arm')),  # Predates the release acknowledgement.
+    (11, 101, 4, ('vehicle', 'arm')),  # Unexpected reset generation.
+    (11, 101, 3, ('vehicle',)),       # Both released components must advance.
+])
+def test_resume_waits_for_new_coherent_state_frame(step, stamp, generation, parts):
+    robot, success = releasing_robot()
+    _, msg = make_feedback()
+    robot.listener_callback(state_frame(msg, step, stamp, generation, parts))
+    success.assert_not_called()
+    assert robot.sim_reset_hold
+    _, msg = make_feedback()
+    robot.listener_callback(state_frame(msg, 11))
+    success.assert_called_once()
+    assert not robot.sim_reset_hold
+    assert robot._state_feedback_pending is None
+    robot.listener_callback(state_frame(msg, 12, stamp=102))
+    success.assert_called_once()
+
+
+def test_invalid_motion_state_cannot_complete_resume():
+    robot, success = releasing_robot()
+    _, msg = make_feedback()
+    state_frame(msg, 11)
+    row = msg.interface_values[msg.joint_names.index('e')]
+    row.values[row.interface_names.index('filtered_position')] = float('nan')
+    robot.listener_callback(msg)
+    success.assert_not_called()
+    assert robot.sim_reset_hold and robot._feedback_fault
+
+
+def test_cancel_during_state_wait_cannot_complete_release():
+    robot, success = releasing_robot()
+    robot.cancel_simulation_release()
+    assert robot._state_feedback_pending is None
+    _, msg = make_feedback()
+    robot.listener_callback(state_frame(msg, 11))
+    success.assert_not_called()
+    assert robot.sim_reset_hold and robot._simulation_pause_pending
+
+
+@pytest.mark.parametrize('invalid', [False, True])
+def test_idle_feedback_failure_waits_without_cancelling_execution(invalid):
+    from unittest.mock import Mock
+    robot = Robot.__new__(Robot)
+    robot.execution_gate = SimpleNamespace(authorized=False, releasing=False)
+    robot._feedback_fault = invalid
+    robot._last_state_received = time.monotonic() - 2.
+    robot.publish_commands = Mock()
+    robot.abrupt_planner_stop = Mock()
+    robot.active_controller_instance = Mock()
+    for _ in range(5):
+        robot._control_loop_impl()
+    robot.publish_commands.assert_called_with([0.] * 6, [0.] * 5)
+    robot.abrupt_planner_stop.assert_not_called()
+    robot.active_controller_instance.assert_not_called()

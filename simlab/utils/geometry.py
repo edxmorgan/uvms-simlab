@@ -40,21 +40,6 @@ def makeBox(fixed, scale, marker_type, initial_pose):
         marker.color.a = 1.0
     return marker
 
-def is_point_valid(workspace_hull, vehicle_body_hull, point):
-    """
-    Returns True if 'point' is in the workspace hull but *not* in the vehicle hull.
-    Equivalently, we want:  point ∈ (Workspace \\ Vehicle) = Workspace ∩ (Vehicle)^c
-    """
-    inside_workspace = np.all(
-        np.dot(workspace_hull.equations[:, :-1], point) + workspace_hull.equations[:, -1] <= 0
-    )
-    inside_vehicle = np.all(
-        np.dot(vehicle_body_hull.equations[:, :-1], point) + vehicle_body_hull.equations[:, -1] <= 0
-    )
-    # accept the point if it is inside the workspace and *not* inside the vehicle hull.
-    return inside_workspace and not inside_vehicle
-
-
 def generate_rov_ellipsoid(a=0.5, b=0.3, c=0.2, num_points=10000):
     points = []
     while len(points) < num_points:

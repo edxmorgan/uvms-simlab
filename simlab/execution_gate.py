@@ -17,6 +17,7 @@ class ExecutionGate:
         self.authorized = False
         self.releasing = False
         self.controllers_ready = False
+        self.active_controller_names = None
         self.checked_at = 0.
         self.query = None
         self.last_status = None
@@ -34,14 +35,26 @@ class ExecutionGate:
         self.paused_components = set(getattr(self, 'simulated_components',
                                             ('vehicle', 'manipulator'))) if paused else set()
 
-    def ready(self):
+    def command_controllers_ready(self, components=None):
+        if components is None:
+            components = (getattr(self, 'active_components', None) if self.authorized else None)
+        components = set(components or ('vehicle', 'manipulator'))
+        active = getattr(self, 'active_controller_names', None)
+        if active is None:
+            return self.controllers_ready
+        prefix = self.robot.prefix
+        names = {'vehicle': f'vehicle_effort_controller_{prefix}',
+                 'manipulator': f'manipulation_effort_controller_{prefix}'}
+        return all(names[part] in active for part in components)
+
+    def ready(self, components=None):
         r = self.robot
         received = getattr(r, '_last_state_received', None)
-        return (self.controllers_ready and time.monotonic()-self.checked_at < 2.
+        return (getattr(r,"active_model_ready",True) and not getattr(r,"active_model_updating",False)
+                and self.command_controllers_ready(components) and time.monotonic()-self.checked_at < 2.
                 and received is not None and time.monotonic()-received < .5
                 and not getattr(r, '_feedback_fault', False)
                 and r.get_state()['status'] == 'active'
-                and getattr(r, '_hardware_estimator_valid', True)
                 and not r.sim_reset_hold
                 and not getattr(r, '_simulation_pause_pending', False))
 
@@ -57,6 +70,7 @@ class ExecutionGate:
                 self.query = self.client.call_async(ListControllers.Request())
             except Exception as error:
                 self.controllers_ready = False
+                self.active_controller_names = set()
                 self.robot.node.get_logger().error(f'Controller readiness request failed: {error}')
                 if self.authorized:
                     self.robot.stop_on_control_fault('Controller readiness request failed')
@@ -69,19 +83,22 @@ class ExecutionGate:
                 if time.monotonic() - requested_at >= 2.:
                     self.query = None
                     self.controllers_ready = False
+                    self.active_controller_names = set()
                     if self.authorized:
                         self.robot.stop_on_control_fault('Controller liveness confirmation timed out')
                     return
                 try:
                     active = {c.name for c in future.result().controller if c.state == 'active'}
+                    self.active_controller_names = active
                     self.controllers_ready = {
                         f'vehicle_effort_controller_{self.robot.prefix}',
                         f'manipulation_effort_controller_{self.robot.prefix}'} <= active
                     self.checked_at = time.monotonic()
                 except Exception:
                     self.controllers_ready = False
+                    self.active_controller_names = set()
                 self.query = None
-                if not self.controllers_ready and self.authorized and not self.releasing:
+                if not self.command_controllers_ready() and self.authorized and not self.releasing:
                     self.robot.stop_on_control_fault('Command controllers became inactive')
             self.query.add_done_callback(done)
         if self.authorized and time.monotonic() - self.checked_at >= 2.:
@@ -101,15 +118,18 @@ class ExecutionGate:
         requested = set(components)
         if not requested or not requested <= {'vehicle', 'manipulator'}:
             return False
-        if not self.ready():
+        # Only the components claimed by this action may gate its command path.
+        # An idle or failed arm controller must not disable vehicle-only teleop.
+        required = requested | (getattr(self, 'active_components', set()) if self.authorized else set())
+        if not self.ready(required):
             self.robot.node.get_logger().warning('Motion rejected: fresh feedback and active command controllers required')
             return False
         # Do not widen an in-flight release. The caller can retry after its ack.
         if self.releasing:
             return requested <= self.active_components
+        pending = requested & self.paused_components
         self.authorized = True
         self.active_components = getattr(self, 'active_components', set()) | requested
-        pending = requested & self.paused_components
         if pending:
             self.releasing = True
             epoch = getattr(self, '_authorization_epoch', 0)

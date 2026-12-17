@@ -5,8 +5,9 @@ import pytest
 from builtin_interfaces.msg import Time
 from control_msgs.msg import DynamicJointState, InterfaceValue
 from simlab.effort_visualization import (
-    AXES, EffortVisualization, arm_estimate, joint_geometry, joint_wrench, vehicle_wrench,
+    AXES, EffortVisualization, joint_geometry, joint_wrench, vehicle_wrench,
 )
+from simlab.disturbance_feedback import disturbance_state, disturbance_component
 
 
 def description(prefix='robot_1_'):
@@ -14,6 +15,18 @@ def description(prefix='robot_1_'):
         f'<joint name="{prefix}_axis_{a}" type="{kind}"><child link="{prefix}{a}"/>'
         f'<axis xyz="{v}"/></joint>' for a, kind, v in zip(AXES,
         ['revolute']*4+['prismatic'], ['0 0 1', '0 1 0', '0 1 0', '0 0 -1', '0 0 1'])) + '</robot>'
+
+
+def arm_snapshot(row):
+    fields = {'estimator_valid': 1.}
+    for a in 'edcb':
+        fields.update({'estimated_disturbance.torque.'+a: 0.,
+                       'estimator_disturbance_observable.'+a: 1.,
+                       'estimator_joint_locked.'+a: 0., 'estimator_joint_at_limit.'+a: 0.})
+    fields.update({f'estimated_disturbance.covariance.{i}.{j}': float(i == j)
+                   for i in range(4) for j in range(4)})
+    fields.update(row)
+    return disturbance_state(fields, Time(), arm=True)
 
 
 def test_urdf_axis_sign_and_force_torque_units():
@@ -36,18 +49,16 @@ def test_vehicle_proper_rotation_preserves_norm_and_is_involutory():
 def test_locked_or_contact_not_shown_as_valid_estimate(flag, status):
     row = {'estimator_valid': 1., 'estimator_disturbance_observable.b': 1.,
            'estimated_disturbance.torque.b': .2, flag: 1.}
-    value, reason = arm_estimate(row, 'b')
-    assert value is None and status in reason
+    value, _, reason = disturbance_component(arm_snapshot(row), 3)
+    assert math.isnan(value) and status in reason
 
 
 def test_missing_or_nonfinite_estimates_not_zero():
-    assert arm_estimate({}, 'e')[0] is None
-    row = {'estimator_valid': 1., 'estimator_disturbance_observable.e': 1.,
-           'estimated_disturbance.torque.e': math.nan}
-    assert arm_estimate(row, 'e')[0] is None
+    assert math.isnan(disturbance_component(disturbance_state({}, Time(), arm=True), 0)[0])
+    row = {'estimated_disturbance.torque.e': math.nan}
+    assert math.isnan(disturbance_component(arm_snapshot(row), 0)[0])
     row['estimated_disturbance.torque.e'] = -.04
-    assert arm_estimate(row, 'e') == (-.04, '')
-    assert arm_estimate(row, 'a') == (None, 'not estimated')
+    assert disturbance_component(arm_snapshot(row), 0) == (-.04, 1., 'estimate valid')
 
 
 def test_ros_messages_frames_timestamp_clear_stale_and_multi_robot(monkeypatch):
@@ -74,6 +85,21 @@ def test_ros_messages_frames_timestamp_clear_stale_and_multi_robot(monkeypatch):
     msg.interface_values.append(InterfaceValue(
         interface_names=components + ['estimated_disturbance.' + k for k in components] + ['estimator_valid'],
         values=[1., -2., 3., -4., 5., -6., .1, -.2, .3, -.4, .5, -.6, 1.]))
+    # Native producers export complete estimates, flags and covariance.
+    arm_row = msg.interface_values[1]
+    fields = dict(zip(arm_row.interface_names, arm_row.values))
+    for axis in 'edcb':
+        fields.setdefault('estimated_disturbance.torque.'+axis, 0.)
+        fields['estimator_disturbance_observable.'+axis] = 1.
+        fields['estimator_joint_locked.'+axis] = fields['estimator_joint_at_limit.'+axis] = 0.
+    fields.update({f'estimated_disturbance.covariance.{i}.{j}': float(i == j)
+                   for i in range(4) for j in range(4)})
+    arm_row.interface_names, arm_row.values = list(fields), list(fields.values())
+    vehicle_row = msg.interface_values[-1]
+    for i in range(6):
+        for j in range(6):
+            vehicle_row.interface_names.append(f'estimated_disturbance.covariance.{i}.{j}')
+            vehicle_row.values.append(float(i == j))
     monkeypatch.setattr('simlab.effort_visualization.time.monotonic', lambda: 10.)
     EffortVisualization.receive(node, msg)
     EffortVisualization.publish(node)

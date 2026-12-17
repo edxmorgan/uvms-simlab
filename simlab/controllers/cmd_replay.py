@@ -1,5 +1,6 @@
 import json
 import os
+from copy import deepcopy
 from enum import Enum
 from pathlib import Path
 
@@ -30,6 +31,13 @@ class CmdReplayController(ControllerTemplate):
 
     name = "CmdReplay"
     registry_name = "CmdReplay"
+    configuration_fields = (
+        'profile_name', 'config_path', 'csv_path', 'time_column', 'repeats',
+        'max_sim_time_step_sec', 'subsystem_mode', 'reset_config', 'recording_config', 'tool_reference_config',
+        'vehicle_columns', 'arm_columns', 'vehicle_reference_velocity_columns',
+        'vehicle_reference_acceleration_columns', 'arm_reference_velocity_columns',
+        'arm_reference_acceleration_columns', 'reference_curve_path',
+    )
 
     DEFAULT_PROFILE = ""
     DEFAULT_TIME_COLUMN = "time_sec"
@@ -63,6 +71,11 @@ class CmdReplayController(ControllerTemplate):
         self.profile_name = str(self._get_or_declare_parameter("cmd_replay_profile", self.DEFAULT_PROFILE)).strip()
         self.csv_path = ""
         self.config_path = ""
+        self.reference_curve = None
+        self.execution_disturbance = None
+        self.execution_clock = None
+        self.reference_curve_path = ''
+        self._curve_sample_cache = None
         self.time_column = self.DEFAULT_TIME_COLUMN
         self.vehicle_columns = self._parse_columns(self.DEFAULT_VEHICLE_COLUMNS, expected_size=6)
         self.arm_columns = self._parse_columns(self.DEFAULT_ARM_COLUMNS, expected_size=self.arm_dof + 1)
@@ -108,10 +121,14 @@ class CmdReplayController(ControllerTemplate):
         self.arm_reference_position = np.zeros((0, self.arm_dof + 1), dtype=float)
         self.arm_reference_velocity = np.zeros((0, self.arm_dof + 1), dtype=float)
         self.arm_reference_acceleration = np.zeros((0, self.arm_dof + 1), dtype=float)
+        self.tool_reference_config = None
+        self.tool_reference_pose = None
+        self.tool_reference_velocity = None
         self.duration_sec = 0.0
         self.reset_config = self._default_reset_config()
         self.subsystem_mode = self._default_subsystem_mode()
         self.recording_config = self._default_recording_config()
+        self._recording_enabled_override = None
 
         if self.profile_name:
             self.load_profile(self.profile_name)
@@ -122,6 +139,11 @@ class CmdReplayController(ControllerTemplate):
         if not self.node.has_parameter(name):
             self.node.declare_parameter(name, default_value)
         return self.node.get_parameter(name).value
+
+    def configuration_snapshot(self) -> dict:
+        # Manual recordings also need the replay profile and effective routing.
+        # Playback progress is runtime state and must not change context revisions.
+        return deepcopy(super().configuration_snapshot())
 
     def _parse_columns(self, value, expected_size: int) -> list:
         if isinstance(value, str):
@@ -169,6 +191,21 @@ class CmdReplayController(ControllerTemplate):
             self.lifecycle_state = CmdReplayState.ERROR
             return False
 
+        execution_disturbance = manifest.get('execution_disturbance')
+        if execution_disturbance is not None and (
+                not isinstance(execution_disturbance, dict)
+                or execution_disturbance.get('synchronized') is not True):
+            self.node.get_logger().error('execution_disturbance must be an object with synchronized=true')
+            self.stop_playback()
+            self.lifecycle_state = CmdReplayState.ERROR
+            return False
+        execution_clock = manifest.get('execution_clock')
+        if execution_clock not in (None, 'paused_reset'):
+            self.node.get_logger().error('execution_clock must be paused_reset when specified')
+            self.stop_playback()
+            self.lifecycle_state = CmdReplayState.ERROR
+            return False
+
         playback = manifest.get("playback", {})
         columns = manifest.get("columns", {})
         subsystem_mode = manifest.get("subsystem_mode", {})
@@ -207,7 +244,12 @@ class CmdReplayController(ControllerTemplate):
 
         self.stop_playback()
         self.profile_name = profile_name
+        self.execution_disturbance = execution_disturbance.copy() if execution_disturbance is not None else None
+        self.execution_clock = execution_clock
         self.config_path = str(manifest_path)
+        self.reference_curve = None
+        self.reference_curve_path = str(manifest.get('reference_curve',''))
+        self._curve_sample_cache = None
         self.csv_path = str(profile_dir / csv_name)
         self.time_column = str(manifest.get("time_column", self.DEFAULT_TIME_COLUMN))
         self.subsystem_mode = self._merge_subsystem_mode(self._default_subsystem_mode(), subsystem_mode)
@@ -237,6 +279,8 @@ class CmdReplayController(ControllerTemplate):
             expected_size=self.arm_dof + 1,
         )
         self.recording_config = self._merge_recording_config(self._default_recording_config(), recording)
+        if self._recording_enabled_override is not None:
+            self.recording_config['enabled'] = self._recording_enabled_override
         self.reset_config = self._merge_reset_config(
             self._default_reset_config(),
             manifest.get("reset", {}),
@@ -252,7 +296,14 @@ class CmdReplayController(ControllerTemplate):
         self.arm_reference_acceleration = np.zeros((0, self.arm_dof + 1), dtype=float)
         self.duration_sec = 0.0
 
-        self._load_csv(self.csv_path)
+        self.tool_reference_config = manifest.get('tool_reference')
+        try:
+            self._load_csv(self.csv_path)
+        except ValueError as error:
+            self.times_sec = np.array([], dtype=float)
+            self.lifecycle_state = CmdReplayState.ERROR
+            self.node.get_logger().error(f'CmdReplay profile rejected: {error}')
+            return False
         self.node.get_logger().info(f"CmdReplay selected profile '{profile_name}'.")
         return self.times_sec.size > 0
 
@@ -294,7 +345,12 @@ class CmdReplayController(ControllerTemplate):
         config["enabled"] = bool(override.get("enabled", config["enabled"]))
         return config
 
+    def set_recording_enabled(self, enabled: bool) -> None:
+        self._recording_enabled_override = bool(enabled)
+        self.recording_config['enabled'] = bool(enabled)
+
     def recording_enabled(self) -> bool:
+        """Request owned MCAP capture; command CSV profiles remain input only."""
         return bool(self.recording_config.get("enabled", False))
 
     def _merge_subsystem_mode(self, base: dict, override: dict) -> dict:
@@ -533,8 +589,28 @@ class CmdReplayController(ControllerTemplate):
                 warn_missing=False,
             )
 
+        self.tool_reference_pose = None
+        self.tool_reference_velocity = None
+        tool_config = getattr(self, 'tool_reference_config', None)
+        if tool_config is not None:
+            if not isinstance(tool_config, dict) or tool_config.get('frame') != 'map_nwu':
+                raise ValueError('Tool references require the map_nwu frame')
+            pose_columns = tool_config.get('pose_columns', [])
+            velocity_columns = tool_config.get('velocity_columns', [])
+            if len(pose_columns) != 6 or len(velocity_columns) != 3:
+                raise ValueError('Tool reference requires six pose and three velocity columns')
+            if any(column not in names for column in pose_columns+velocity_columns):
+                raise ValueError('Tool reference CSV columns are missing')
+            self.tool_reference_pose = np.column_stack([np.atleast_1d(data[k]) for k in pose_columns])
+            self.tool_reference_velocity = np.column_stack([np.atleast_1d(data[k]) for k in velocity_columns])
+            if not np.isfinite(self.tool_reference_pose).all() or not np.isfinite(self.tool_reference_velocity).all():
+                raise ValueError('Tool references must be finite')
+
         order = np.argsort(self.times_sec)
         self.times_sec = self.times_sec[order]
+        if self.tool_reference_pose is not None:
+            self.tool_reference_pose = self.tool_reference_pose[order]
+            self.tool_reference_velocity = self.tool_reference_velocity[order]
         self.vehicle_commands = self.vehicle_commands[order]
         self.arm_commands = self.arm_commands[order]
         self.vehicle_reference_pose = self.vehicle_reference_pose[order]
@@ -556,6 +632,9 @@ class CmdReplayController(ControllerTemplate):
             & np.all(np.isfinite(self.arm_reference_acceleration), axis=1)
         )
         self.times_sec = self.times_sec[finite]
+        if self.tool_reference_pose is not None:
+            self.tool_reference_pose = self.tool_reference_pose[finite]
+            self.tool_reference_velocity = self.tool_reference_velocity[finite]
         self.vehicle_commands = self.vehicle_commands[finite]
         self.arm_commands = self.arm_commands[finite]
         self.vehicle_reference_pose = self.vehicle_reference_pose[finite]
@@ -578,6 +657,11 @@ class CmdReplayController(ControllerTemplate):
         else:
             sample_period = 0.0
         self.duration_sec = float(self.times_sec[-1]) + sample_period
+        if getattr(self,'reference_curve_path',''):
+            from simlab.replay_reference_curve import ReplayReferenceCurve
+            self.reference_curve = ReplayReferenceCurve(Path(self.config_path).parent/self.reference_curve_path)
+            if abs(self.reference_curve.start-self.times_sec[0])>1e-8 or abs(self.reference_curve.end-self.times_sec[-1])>.02:
+                raise ValueError('Continuous reference and replay time ranges differ')
 
         self.node.get_logger().info(
             f"CmdReplay loaded {self.times_sec.size} samples from {path}, "
@@ -774,6 +858,7 @@ class CmdReplayController(ControllerTemplate):
         target_vel: np.ndarray,
         target_acc: np.ndarray,
         dt: float,
+        *, feedback=None,
     ) -> np.ndarray:
         index = self._current_sample_index()
         if index is None:
@@ -788,6 +873,7 @@ class CmdReplayController(ControllerTemplate):
         dq_ref: np.ndarray,
         ddq_ref: np.ndarray,
         dt: float,
+        *, feedback=None,
     ) -> np.ndarray:
         index = self._current_sample_index()
         if index is None:
@@ -813,6 +899,17 @@ class CmdReplayController(ControllerTemplate):
             return np.zeros(self.arm_dof + 1, dtype=float)
         return self.arm_commands[int(index)].copy()
 
+    def tool_reference_at(self, index):
+        if getattr(self,'reference_curve',None) is not None:
+            # The normal issued-reference path computes tool FK/Jacobian from
+            # these consistent vehicle/joint targets; old tool samples cannot
+            # describe a newly conditioned reference.
+            return None
+        if index is None or self.tool_reference_pose is None:
+            return None
+        return (self.tool_reference_pose[int(index)].copy(),
+                self.tool_reference_velocity[int(index)].copy())
+
     def vehicle_reference_at(self, index) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if index is None:
             return (
@@ -821,6 +918,8 @@ class CmdReplayController(ControllerTemplate):
                 np.zeros(6, dtype=float),
             )
         index = int(index)
+        if getattr(self,'reference_curve',None) is not None:
+            return tuple(x.copy() for x in self._continuous_reference(index)[:3])
         return (
             self.vehicle_reference_pose[index].copy(),
             self.vehicle_reference_vel[index].copy(),
@@ -835,11 +934,22 @@ class CmdReplayController(ControllerTemplate):
                 np.zeros(self.arm_dof + 1, dtype=float),
             )
         index = int(index)
+        if getattr(self,'reference_curve',None) is not None:
+            return tuple(x.copy() for x in self._continuous_reference(index)[3:])
         return (
             self.arm_reference_position[index].copy(),
             self.arm_reference_velocity[index].copy(),
             self.arm_reference_acceleration[index].copy(),
         )
+
+    def _continuous_reference(self,index):
+        # Reset/preparation asks for a specific endpoint; active replay uses
+        # elapsed replay time, avoiding a zero-order-held position trajectory.
+        t=float(self._sample_time_sec if self.enabled else self.times_sec[index])
+        cache=self._curve_sample_cache
+        if cache is None or cache[0]!=t:
+            cache=(t,self.reference_curve.sample(t));self._curve_sample_cache=cache
+        return cache[1]
 
     def _current_sample_index(self):
         if not self.enabled:

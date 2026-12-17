@@ -1,7 +1,6 @@
 from bringup.scene_runtime import robot_link_owners
-from functools import lru_cache
 import numpy as np
-import trimesh, fcl
+import trimesh
 from visualization_msgs.msg import Marker
 from std_msgs.msg import ColorRGBA
 from scipy.spatial.transform import Rotation as R
@@ -27,27 +26,10 @@ def se3_from_rpy_xyz(rpy, xyz):
     return T
 
 def fcl_bvh_from_mesh(path, scale=[1.0, 1.0, 1.0], rpy=(0.0, 0.0, 0.0), xyz=(0.0, 0.0, 0.0)):
+    from bringup.collision_geometry import collision_mesh_asset
     scale = (float(scale),) * 3 if np.isscalar(scale) else tuple(scale)
-    return _cached_fcl_bvh(str(path), scale, tuple(rpy), tuple(xyz))
-
-
-@lru_cache(maxsize=64)
-def _cached_fcl_bvh(path, scale, rpy, xyz):
-    # Immutable geometry is shared; each world owns its CollisionObjects/transforms.
-    from bringup.collision_geometry import collision_surface_mesh
-    mesh = collision_surface_mesh(4, (), path, scale)
-    V = np.asarray(mesh.vertices, dtype=np.float64)
-    if any(abs(v) > 1e-12 for v in rpy) or any(abs(v) > 1e-12 for v in xyz):
-        transform = se3_from_rpy_xyz(rpy, xyz)
-        V = V @ transform[:3, :3].T + transform[:3, 3]
-    F = np.asarray(mesh.faces, dtype=np.int32)
-    if V.size == 0 or F.size == 0:
-        raise RuntimeError(f'Empty mesh after transforms, check file, {path}')
-    bvh = fcl.BVHModel()
-    bvh.beginModel(V.shape[0], F.shape[0])
-    bvh.addSubModel(V, F)
-    bvh.endModel()
-    return bvh, V.shape[0], F.shape[0]
+    asset = collision_mesh_asset(str(path), scale, tuple(rpy), tuple(xyz))
+    return asset.geometry, len(asset.vertices), len(asset.faces)
 
 def make_marker(ns, mid, frame, scale_xyz, pos_world, color):
     m = Marker()

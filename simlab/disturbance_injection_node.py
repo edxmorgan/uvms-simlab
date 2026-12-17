@@ -11,7 +11,7 @@ from control_msgs.msg import DynamicJointState
 from geometry_msgs.msg import WrenchStamped
 from rclpy.qos import qos_profile_sensor_data
 from simlab.motion_planning.kinematics.forward.tool_wrench import ToolWrenchMapper
-from simlab.uvms_parameters_sim import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 from simlab.shutdown import spin_until_shutdown
 
 import rclpy
@@ -28,6 +28,7 @@ from simlab.msg import DisturbanceRunStatus
 from simlab.disturbance_waveforms import validate_options, load_vector
 from simlab.disturbances import waveform_identity
 from simlab.task_wrench_estimation import TaskWrenchObserver
+from simlab.disturbance_start_contract import paused_origin, initial_command_accepted, waveform_time
 
 
 def goal_options(goal):
@@ -36,7 +37,9 @@ def goal_options(goal):
         waveform=list(goal.waveforms), phase=list(goal.phases_deg), delay=list(goal.delays_s),
         frequency=goal.frequency_hz, period=None, cycles=goal.cycles, seed=goal.seed,
         end_frequency=goal.end_frequency_hz or None,
-        correlation_time=goal.correlation_time_s))
+        correlation_time=goal.correlation_time_s,
+        synchronize_execution=getattr(goal, 'execution_synchronized', False),
+        execution_id=getattr(goal, 'execution_id', '')))
 
 
 class DisturbanceInjectionNode(Node):
@@ -49,6 +52,7 @@ class DisturbanceInjectionNode(Node):
         self.stop_requested = False
         self.run = None
         self.states = {}
+        self.execution_ids = set()
         self.joint_states = deque(maxlen=200)
         self.task_mapper = None
         self.tf_buffer = tf2_ros.Buffer()
@@ -106,7 +110,7 @@ class DisturbanceInjectionNode(Node):
                 raise ValueError('Task disturbance world/body transform unavailable: '+str(error)) from error
         if self.task_mapper is None:
             self.task_mapper = ToolWrenchMapper(get_package_share_directory('simlab'),
-                ReachParams.base_T0_new, ReachParams.tipOffset)
+                ARM_DEFAULTS.base_T0_new, ARM_DEFAULTS.tipOffset)
         return joints, rotation, msg.header.stamp
 
     def publish_task_wrench(self, values, stamp=None):
@@ -128,6 +132,12 @@ class DisturbanceInjectionNode(Node):
             options = goal_options(goal)
             if options.space == 'task':
                 self.task_state(options.wrench_frame)
+            if options.synchronize_execution:
+                if not hasattr(DisturbanceCommand(), 'waveform_sample'):
+                    raise ValueError('Synchronized injection requires the updated simulator message interfaces')
+                paused_origin({c:m for c,(m,t) in self.states.items()})
+                if options.execution_id in self.execution_ids:
+                    raise ValueError('Execution id already used for injection; start a new execution')
         except (ValueError, OverflowError, RuntimeError) as error:
             self.get_logger().warning(f'Rejected disturbance configuration: {error}')
             return GoalResponse.REJECT
@@ -135,6 +145,8 @@ class DisturbanceInjectionNode(Node):
             self.get_logger().warning('Rejected run: busy, owned or simulation receivers unavailable')
             return GoalResponse.REJECT
         self.busy = True
+        if options.synchronize_execution:
+            self.execution_ids.add(options.execution_id)
         self.stop_requested = False
         return GoalResponse.ACCEPT
 
@@ -148,12 +160,15 @@ class DisturbanceInjectionNode(Node):
         self.status.header.stamp = self.get_clock().now().to_msg()
         self.status_pub.publish(self.status)
 
-    def command(self, session, sequence, values, acquire=False, release=False):
+    def command(self, session, sequence, values, acquire=False, release=False, waveform_time=None):
         msg = DisturbanceCommand()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = self.prefix+'base_link'
         msg.session_id, msg.sequence = session, sequence
         msg.acquire, msg.release = acquire, release
+        if hasattr(msg, 'waveform_sample'):
+            msg.waveform_sample = waveform_time is not None
+            msg.waveform_time = float(waveform_time) if waveform_time is not None else -1.
         msg.joint_names = [self.prefix+'_axis_'+axis for axis in 'edcb']
         msg.joint_torques = list(values[6:])
         for i, vector in enumerate((msg.body_wrench.force, msg.body_wrench.torque)):
@@ -163,7 +178,7 @@ class DisturbanceInjectionNode(Node):
 
     async def execute(self, handle):
         options = goal_options(handle.request)
-        duration = 2.+options.max_delay+options.period*options.cycles+3.
+        duration = (0. if options.synchronize_execution else 2.)+options.max_delay+options.period*options.cycles+3.
         session = str(uuid.uuid4())
         self.status = DisturbanceRunStatus(session_id=session, state='acquiring', duration_s=duration,
             configuration_json=json.dumps(dict(channels=[vars(c) for c in options.channels],
@@ -172,19 +187,44 @@ class DisturbanceInjectionNode(Node):
                 waveform_implementations=[waveform_identity(name) for name in dict.fromkeys(options.waveform)],
                 space=options.space, wrench_frame=options.wrench_frame,
                 application_frame=self.prefix+'joint_4' if options.space == 'task' else None,
-                mounting=ReachParams.base_T0_new if options.space == 'task' else None,
-                tip=ReachParams.tipOffset if options.space == 'task' else None,
-                robot_prefix=self.prefix, clock='vehicle accumulated dynamics-step time')))
+                mounting=ARM_DEFAULTS.base_T0_new.tolist() if options.space == 'task' else None,
+                tip=ARM_DEFAULTS.tipOffset.tolist() if options.space == 'task' else None,
+                robot_prefix=self.prefix, clock='vehicle accumulated dynamics-step time',
+                execution_synchronized=options.synchronize_execution, execution_id=options.execution_id,
+                baseline_dynamics_time=None, generations=None, initial_sequence=None,
+                prelude_s=0. if options.synchronize_execution else 2.)))
         self.run = SimpleNamespace(handle=handle, options=options, session=session, sequence=0,
             elapsed=0., duration=duration, baseline=None, generations=None,
-            deadline=time.monotonic()+3., finishing=None, finish_time=None, future=Future())
+            initial_sequence=None, armed=False,
+            motion_seen=False, release_transition_started=None,
+            deadline=time.monotonic()+10., finishing=None, finish_time=None, future=Future())
         # Yield to the executor; only the steady-clock timer advances this run.
         future = self.run.future
         return await future
 
-    def send(self, values, acquire=False, release=False):
+    def send(self, values, acquire=False, release=False, waveform_time=None):
         self.run.sequence += 1
-        self.command(self.run.session, self.run.sequence, values, acquire=acquire, release=release)
+        self.command(self.run.session, self.run.sequence, values, acquire=acquire, release=release,
+                     waveform_time=waveform_time)
+
+    def update_start_configuration(self):
+        run = self.run
+        config = json.loads(self.status.configuration_json)
+        config.update(baseline_dynamics_time=run.baseline, generations=run.generations,
+                      initial_sequence=run.initial_sequence)
+        self.status.configuration_json = json.dumps(config)
+
+    def send_waveform(self, elapsed):
+        a = self.run.options
+        coordinate = waveform_time(elapsed, a.synchronize_execution)
+        values = load_vector(a.channels, coordinate,
+            a.frequency, a.period*a.cycles, a.end_frequency, seed=a.seed,
+            correlation_time=a.correlation_time)
+        if a.space == 'task':
+            joints, rotation, stamp = self.task_state(a.wrench_frame)
+            values, tool_wrench = self.task_mapper.resolve(joints, values[:6], a.wrench_frame, rotation)
+            self.publish_task_wrench(tool_wrench, stamp)
+        self.send(values, waveform_time=coordinate)
 
     def begin_finish(self, reason):
         if self.run.finishing is None:
@@ -245,38 +285,63 @@ class DisturbanceInjectionNode(Node):
                 elif run.baseline is None:
                     self.send([0.]*10, acquire=True)
                     if all(m.lease_active and m.lease_owner==run.session for m,t in self.states.values()):
-                        run.baseline = self.states['vehicle'][0].dynamics_time
+                        if run.options.synchronize_execution:
+                            run.baseline = paused_origin({c:m for c,(m,t) in self.states.items()})
+                        else:
+                            run.baseline = self.states['vehicle'][0].dynamics_time
                         run.generations = {c:m.generation for c,(m,t) in self.states.items()}
-                        self.status.state = 'running'
+                        if run.options.synchronize_execution:
+                            self.send_waveform(0.)
+                            run.initial_sequence = run.sequence
+                            self.status.state = 'priming'
+                        else:
+                            self.status.state = 'running'
+                        self.update_start_configuration()
                     elif now > run.deadline:
                         self.begin_finish('Could not acquire both simulator receivers')
                 elif any(m.generation!=run.generations[c] for c,(m,t) in self.states.items()):
                     self.begin_finish('Simulator reset during injection')
                 elif any(not m.lease_active or m.lease_owner!=run.session for m,t in self.states.values()):
                     self.begin_finish('Injection lease lost')
+                elif run.options.synchronize_execution and not run.armed:
+                    if initial_command_accepted({c:m for c,(m,t) in self.states.items()},
+                            run.session, run.initial_sequence, run.generations, run.baseline):
+                        run.armed = True
+                        self.status.state = 'armed'
+                    elif now > run.deadline:
+                        self.begin_finish('Both receivers did not acknowledge the initial command')
+                    else:
+                        self.send_waveform(0.)
                 else:
                     elapsed = self.states['vehicle'][0].dynamics_time-run.baseline
                     paused = [m.paused for m,t in self.states.values()]
                     if elapsed < run.elapsed:
                         self.begin_finish('Dynamics clock moved backwards')
                     elif any(paused) and not all(paused):
-                        self.begin_finish('Vehicle and arm pause states differ')
+                        # The two independent receiver heartbeats need not report
+                        # release in the same executor tick. Only the initial
+                        # handover gets a bounded grace interval.
+                        if run.options.synchronize_execution and not run.motion_seen:
+                            if run.release_transition_started is None:
+                                run.release_transition_started = now
+                            if now-run.release_transition_started>.25:
+                                self.begin_finish('Vehicle and arm release did not complete together')
+                            else:
+                                run.elapsed = elapsed
+                                self.send_waveform(elapsed)
+                                self.status.state = 'starting'
+                        else:
+                            self.begin_finish('Vehicle and arm pause states differ')
                     else:
                         run.elapsed = elapsed
+                        if not any(paused):
+                            run.motion_seen = True
                         if elapsed >= run.duration:
                             self.begin_finish('Completed')
                         else:
-                            a = run.options
-                            values = load_vector(a.channels, elapsed-2., a.frequency,
-                                a.period*a.cycles, a.end_frequency, seed=a.seed,
-                                correlation_time=a.correlation_time)
-                            if a.space == 'task':
-                                joints, rotation, stamp = self.task_state(a.wrench_frame)
-                                values, tool_wrench = self.task_mapper.resolve(
-                                    joints, values[:6], a.wrench_frame, rotation)
-                                self.publish_task_wrench(tool_wrench, stamp)
-                            self.send(values)
-                            self.status.state = 'paused' if any(paused) else 'running'
+                            self.send_waveform(elapsed)
+                            self.status.state = ('armed' if all(paused) and run.options.synchronize_execution and not run.motion_seen
+                                                 else 'paused' if any(paused) else 'running')
                 if self.run is not None:
                     self.status.elapsed_s = run.elapsed
                     run.handle.publish_feedback(RunDisturbance.Feedback(session_id=run.session,

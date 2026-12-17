@@ -85,4 +85,5 @@ def test_failed_local_search_retries_full_workspace(monkeypatch):
     result = planner.plan_se3_path([0., 0., -1.], [1., 0., 0., 0.],
                                    [1., 0., -1.], [1., 0., 0., 0.], time_limit=.1)
     assert result.is_success, result.message
-    assert calls == [(.05, -1.), (.05, -23.)]
+    assert [bound for _, bound in calls] == [-1., -23.]
+    assert all(callable(condition) for condition, _ in calls)

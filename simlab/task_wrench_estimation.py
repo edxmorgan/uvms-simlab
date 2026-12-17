@@ -7,24 +7,25 @@ from control_msgs.msg import DynamicJointState
 from rclpy.time import Time
 from rclpy.qos import qos_profile_sensor_data
 from simlab.msg import TaskWrenchEstimate
-from simlab.disturbance_waveforms import DOFS
+from simlab.disturbance_feedback import disturbance_state, disturbance_component
 from simlab.motion_planning.kinematics.forward.tool_wrench import ToolWrenchMapper
-from simlab.uvms_parameters_sim import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 
 
-def infer_wrench(mapper, joints, estimates, variances, covariance=None):
+def infer_wrench(mapper, joints, estimates, covariance):
     """Weighted SVD with rank detection; missing rows are never replaced by zero."""
     jacobian, transform = mapper.geometry(joints)
     rotation = np.zeros((6, 6))
     rotation[:3, :3] = rotation[3:, 3:] = transform[:3, :3]
     mapping = jacobian.T @ rotation
-    values, variance = np.asarray(estimates), np.asarray(variances)
-    mask = np.isfinite(values) & np.isfinite(variance) & (variance > 0.)
     # Whiten with the complete covariance: force/torque correlations matter
     # when translating wrench origins. Never discard them after publishing.
-    matrix = np.diag(variance) if covariance is None else np.asarray(covariance, dtype=float)
+    values = np.asarray(estimates)
+    matrix = np.asarray(covariance, dtype=float)
     if matrix.shape != (values.size, values.size):
         raise ValueError('generalized covariance has wrong shape')
+    variance = np.diag(matrix)
+    mask = np.isfinite(values) & np.isfinite(variance) & (variance > 0.)
     selected = matrix[np.ix_(mask, mask)]
     if not np.isfinite(selected).all() or not np.allclose(selected, selected.T, rtol=1e-8, atol=1e-12):
         raise ValueError('generalized covariance is nonfinite or asymmetric')
@@ -82,45 +83,27 @@ class TaskWrenchObserver:
                       for n, v in zip(message.joint_names, message.interface_values)}
             joints = [fields.get(self.prefix+'_axis_'+axis, {}).get('filtered_position', np.nan)
                       for axis in 'edcb']
-            estimates, variances = [], []
-            for index, _, key in DOFS.values():
-                data = fields.get(self.prefix+('IOs' if index < 6 else '_arm_IOs'), {})
-                observable = data.get('estimator_valid') == 1.
-                if index >= 6:
-                    axis = key[-1]
-                    observable &= (data.get('estimator_disturbance_observable.'+axis) == 1.
-                                   and data.get('estimator_joint_locked.'+axis) == 0.
-                                   and data.get('estimator_joint_at_limit.'+axis) == 0.)
-                estimates.append(data.get('estimated_disturbance.'+key, np.nan)
-                                 if observable else np.nan)
-                variances.append(data.get('estimated_disturbance.variance.'+key, np.nan))
-            if self.mapper is None:
-                self.mapper = ToolWrenchMapper(get_package_share_directory('simlab'),
-                                              ReachParams.base_T0_new, ReachParams.tipOffset)
-            covariance = np.diag(variances)
-            full_blocks = {}
+            estimates = []
+            covariance = np.zeros((10, 10))
+            used_parts = []
             for label, suffix, start, count in [('vehicle', 'IOs', 0, 6),
                                                 ('arm', '_arm_IOs', 6, 4)]:
-                data = fields.get(self.prefix+suffix, {})
-                keys = [f'estimated_disturbance.covariance.{i}.{j}'
-                        for i in range(count) for j in range(count)]
-                present = [key in data for key in keys]
-                full_blocks[label] = all(present)
-                # An unavailable arm must not invalidate a vehicle-only estimate.
-                used = any(np.isfinite(estimates[start:start+count]))
-                if any(present) and not all(present) and used:
-                    raise ValueError('incomplete '+label+' wrench covariance')
-                if all(present):
-                    covariance[start:start+count, start:start+count] = np.array(
-                        [data[key] for key in keys]).reshape(count, count)
-            result = infer_wrench(self.mapper, joints, estimates, variances, covariance)
+                snapshot = disturbance_state(fields.get(self.prefix+suffix, {}),
+                                             message.header.stamp, arm=label == 'arm')
+                selected = [disturbance_component(snapshot, i) for i in range(count)]
+                estimates.extend(value for value, _, _ in selected)
+                if snapshot['covariance'] is not None:
+                    covariance[start:start+count, start:start+count] = snapshot['covariance']
+                if any(np.isfinite(value) for value, _, _ in selected):
+                    used_parts.append(label)
+            if self.mapper is None:
+                self.mapper = ToolWrenchMapper(get_package_share_directory('simlab'),
+                                              ARM_DEFAULTS.base_T0_new, ARM_DEFAULTS.tipOffset)
+            result = infer_wrench(self.mapper, joints, estimates, covariance)
             output.rank, output.observations = result['rank'], result['observations']
             output.valid = result['valid']
-            covariance_status = ('full vehicle wrench covariance' if full_blocks['vehicle']
-                                 else 'legacy vehicle diagonal covariance approximation')
-            if any(np.isfinite(estimates[6:])):
-                covariance_status += ('; full arm wrench covariance' if full_blocks['arm']
-                                      else '; legacy arm diagonal covariance approximation')
+            covariance_status = '; '.join('full '+part+' wrench covariance' for part in used_parts)
+            if len(used_parts) == 2:
                 covariance_status += '; cross-system independence approximation'
             output.status = ('equivalent wrench; '+covariance_status if output.valid
                              else 'insufficient observable wrench directions')

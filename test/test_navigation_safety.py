@@ -8,11 +8,13 @@ from geometry_msgs.msg import Pose
 from simlab.dynamic_world import DynamicClearance
 from simlab.motion_planning.dynamic_replanners.base import ReplanDecision
 from simlab.motion_planning.dynamic_replanners.clearance_hysteresis import ClearanceHysteresisReplanner
-from simlab.motion_planning.trajectory_generators.ruckig import RuckigVehicleTrajectoryGenerator
+from simlab.motion_planning.trajectory_generators.ruckig import (
+    RuckigVehicleTrajectoryGenerator, calculate_trajectory)
 from simlab.vehicle_waypoint_mission import VehicleWaypointMission
 from simlab.robot import ControlMode
 from simlab.planner_action_client import PlannerActionClient
 from simlab.robot import Robot as ActualRobot
+from simlab.reference_runtime import IssuedReference
 
 
 @pytest.mark.parametrize('phase', ['unstarted', 'start', 'updated', 'reset', 'closed'])
@@ -22,29 +24,38 @@ def test_actual_trajectory_visualization_uses_read_only_reference(phase):
         generator.start_from_path([0., 0., 0.], [[0., 0., 0.], [1., 0., 0.]],
                                   [.5]*3, [.2]*3, [1.]*3)
     if phase == 'updated':
-        generator.update(0.)
+        generator.install_calculation(calculate_trajectory(generator.calculation_request()))
+        generator.elapsed = .02
     if phase == 'closed':
         generator.close()
-    robot = SimpleNamespace(vehicle_cart_traj=generator, planner=Mock(), node=Mock(),
-                            world_frame='world', control_mode=ControlMode.PLANNER,
-                            sim_reset_hold=phase == 'reset', task_based_controller=False)
-    elapsed = None if generator.out is None else generator.out.time
+    elapsed = generator.elapsed
     reference = generator.current_reference()
-    ActualRobot.trajectory_viz_callback(robot)
-    assert (None if generator.out is None else generator.out.time) == elapsed
+    position, velocity = (np.zeros(3), np.zeros(3)) if reference is None else reference[:2]
+    references = Mock()
+    robot = SimpleNamespace(vehicle_cart_traj=generator, planner=Mock(), node=Mock(),
+                            reference_markers=references,
+                            world_frame='world', map_frame='world', control_mode=ControlMode.PLANNER,
+                            sim_reset_hold=phase == 'reset', task_based_controller=False,
+                            _issued_reference=IssuedReference.capture(state={}, active=True,
+                                reference_stamp_ns=1_000_000_000, reference={
+                                'pose': np.r_[position*[1., -1., -1.], [0.]*3],
+                                'trajectory_direction': velocity*[1., -1., -1.]}))
+    ActualRobot._publish_reference_markers(robot)
+    assert (generator.elapsed) == elapsed
     if phase in ('start', 'updated'):
-        robot.planner.update_target_viz.assert_called_once()
-        np.testing.assert_allclose(robot.planner.update_target_viz.call_args.kwargs['xyz'], reference[0])
-        np.testing.assert_allclose(robot.planner.quat_wxyz_from_x_to_vec_scipy.call_args.args[0], reference[1])
-        robot.planner.clear_target.assert_not_called()
+        references.publish.assert_called_once()
+        marker = references.publish.call_args.kwargs['vehicle']
+        np.testing.assert_allclose(marker['xyz'], reference[0])
+        np.testing.assert_allclose(marker['velocity'], reference[1])
+        references.clear.assert_not_called()
         # Consumers cannot corrupt the generator by mutating the snapshot.
         reference[0][:] = 99.
         reference[1][:] = 99.
         reference[2][:] = 99.
         assert all(np.all(np.abs(value) < 99.) for value in generator.current_reference())
     else:
-        robot.planner.update_target_viz.assert_not_called()
-        robot.planner.clear_target.assert_called_once()
+        references.publish.assert_not_called()
+        references.clear.assert_called_once()
 
 
 @pytest.mark.parametrize('count', [2, 3, 4, 5, 7])
@@ -176,21 +187,26 @@ def test_all_path_points_participate_in_signature():
 
 
 def test_actual_ruckig_preview_does_not_advance_execution():
+    from simlab.motion_planning.trajectory_generators.vehicle_reference import calculate_vehicle_reference
     generator = RuckigVehicleTrajectoryGenerator(SimpleNamespace(get_logger=lambda: Mock()), 3, 0.02, 0)
     generator.start_from_path([0., 0., 0.], np.array([[0., 0., 0.], [1., 0., 0.]]),
                               [0.5]*3, [0.2]*3, [1.]*3)
     assert generator.preview_samples() == []
-    generator.update(0.)
+    compiled = calculate_vehicle_reference(generator.calculation_request(),
+        [[0., 0., 0., 1., 0., 0., 0.], [1., 0., 0., 1., 0., 0., 0.]], 'hold',
+        dict(velocity=[.2]*3, acceleration=[.2]*3, jerk=[1.]*3), horizontal_resolution_m=.01)
+    generator.install_pose_calculation(compiled)
+    generator.reference_at(.02)
     first = generator.preview_samples(sample_dt=0.05)
     second = generator.preview_samples(sample_dt=0.05)
     np.testing.assert_allclose([p for _, p in first], [p for _, p in second])
-    np.testing.assert_allclose(first[0][1], generator.out.new_position)
+    np.testing.assert_allclose(first[0][1], generator.current_reference()[0])
     np.testing.assert_allclose(first[-1][1], [1., 0., 0.])
-    initial_time = generator.out.time
-    generator.update(0.)
-    assert generator.out.time > initial_time
-    generator.update(0.)
-    assert generator.out.time == pytest.approx(0.06)
+    initial_time = generator.elapsed
+    generator.reference_at(.04)
+    assert generator.elapsed > initial_time
+    generator.reference_at(.06)
+    assert generator.elapsed == pytest.approx(0.06)
     generator.close()
 
 
@@ -203,16 +219,17 @@ def test_dynamic_monitor_reads_restored_ruckig_without_changing_execution():
     robot.planner = SimpleNamespace(planned_result={'xyz': [[0., 0., 0.], [1., 0., 0.]]})
     decision = ClearanceHysteresisReplanner._remaining_path_decision(replanner, robot)
     assert decision.action == 'pending'
-    generator.update(0.)
-    before = generator.out.time
+    generator.install_calculation(calculate_trajectory(generator.calculation_request()))
+    generator.elapsed = .02
+    before = generator.elapsed
     world.clearance = .1
     decision = ClearanceHysteresisReplanner._remaining_path_decision(replanner, robot)
     assert decision.action == 'replan'
-    assert generator.out.time == before
+    assert generator.elapsed == before
     world.clearance = 2.
     decision = ClearanceHysteresisReplanner._remaining_path_decision(replanner, robot)
     assert decision.action == 'keep'
-    assert generator.out.time == before
+    assert generator.elapsed == before
 
 
 def test_missing_dynamic_world_is_not_reported_as_valid():
@@ -267,7 +284,8 @@ def test_actual_bitstar_mesh_path_to_incremental_ruckig_trajectory(tmp_path):
     assert result.is_success, result.message
     generator = RuckigVehicleTrajectoryGenerator(node, 3, .01, 100)
     generator.start_from_path(start, result.xyz, [.3]*3, [.2]*3, [.5]*3)
-    generator.update(0.)
+    generator.install_calculation(calculate_trajectory(generator.calculation_request()))
+    generator.elapsed = .01
     assert len(generator.preview_samples(sample_dt=.01)) > 2
     assert world.in_collision_xyz([-.3, 0., 0.])
 
@@ -303,6 +321,7 @@ def test_planning_action_requires_explicit_scene_robot_identity():
     request.start_quat_wxyz = request.goal_quat_wxyz = [1.,0.,0.,0.]
     request.robot_collision_radius = .5
     request.planner_name = 'Bitstar'
+    request.time_limit = .5
     server = SimpleNamespace(scene_participant=SimpleNamespace(held=False),
         fcl_world=SimpleNamespace(robot_prefixes={'robot_real_','robot_2_'}),
         _planners={'Bitstar':None}, _tag='test', get_logger=lambda:Mock())

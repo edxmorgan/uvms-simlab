@@ -4,13 +4,30 @@ import numpy as np
 from rclpy.node import Node
 
 
+def paired_control(vehicle_fn, arm_fn, *, vehicle, arm, dt, feedback=None):
+    """Evaluate one coherent tick, using a joint command API when available."""
+    owner = getattr(vehicle_fn, '__self__', None)
+    if owner is not None and owner is getattr(arm_fn, '__self__', None):
+        joint = getattr(owner, 'whole_body_controller', None)
+        if callable(joint):
+            return joint(**vehicle, **arm, dt=dt, feedback=feedback)
+    return (vehicle_fn(**vehicle, dt=dt, feedback=feedback),
+            arm_fn(**arm, dt=dt, feedback=feedback))
+
+
 class ControllerTemplate(ABC):
-    """Base interface for UVMS vehicle and arm controllers."""
+    """Base interface for UVMS vehicle and arm controllers.
+
+    ``feedback`` is the shared robot state snapshot for this control tick,
+    including estimated disturbances and the control timestamp. Controllers
+    consume the fields they need; transport and lifecycle belong to Robot.
+    """
 
     name: str = ""
     registry_name: str = ""
     configuration_fields: tuple = ()
-    uses_dynamics_observations = False
+    tuning_fields = {}
+    integral_fields = {}
 
     def __init__(self, node: Node, arm_dof: int = 4, robot_prefix: str = ""):
         self.node = node
@@ -27,16 +44,55 @@ class ControllerTemplate(ABC):
     def arm_vector(self, values, label: str) -> np.ndarray:
         return self.vector(values, self.arm_dof + 1, label)
 
+    def initialize_tuning(self):
+        """Load defaults and an optional saved profile once, after construction."""
+        from simlab.controller_profiles import controller_defaults, read_profile
+        values = controller_defaults(self.registry_name, self.robot_prefix,
+            execution_options='vehicle_slew_rate' in self.tuning_fields)
+        if set(values) != set(self.tuning_fields):
+            raise ValueError(f'Incomplete tuning defaults for {self.registry_name}')
+        parameter = f'{self.robot_prefix}{self.registry_name.lower()}_profile'
+        if not self.node.has_parameter(parameter):
+            self.node.declare_parameter(parameter, '')
+        path = self.node.get_parameter(parameter).value
+        if path:
+            values.update(read_profile(path, self.registry_name))
+        self.apply_gains(values)
+
+    def tuning_schema(self):
+        return {name: dict(spec, shape=list(np.asarray(getattr(self, name)).shape))
+                for name, spec in self.tuning_fields.items()}
+
+    def apply_gains(self, gains):
+        """Validate the entire batch before changing parameters or integral state."""
+        if not isinstance(gains, dict) or not gains or not set(gains).issubset(self.tuning_fields):
+            raise ValueError('set_gains requires supported gain arrays only')
+        validated = {}
+        for name, values in gains.items():
+            spec = self.tuning_fields[name]
+            value = np.asarray(values)
+            if value.dtype.kind not in 'iuf':
+                raise ValueError(f'{name} requires numeric values')
+            value = value.astype(float)
+            shape = spec['shape'] if 'shape' in spec else np.asarray(getattr(self, name)).shape
+            if value.shape != tuple(shape) or not np.isfinite(value).all():
+                raise ValueError(f'invalid gain array {name}')
+            if np.any(value < spec.get('minimum', -np.inf)):
+                raise ValueError(f'{name} is below its minimum')
+            if 'exclusive_minimum' in spec and np.any(value <= spec['exclusive_minimum']):
+                raise ValueError(f'{name} must be positive')
+            if np.any(value > spec.get('maximum', np.inf)):
+                raise ValueError(f'{name} exceeds its maximum')
+            validated[name] = value.copy()
+        for name, buffer in self.integral_fields.items():
+            if name in validated and hasattr(self, name):
+                changed = validated[name] != getattr(self, name)
+                setattr(self, buffer, np.where(changed, 0., getattr(self, buffer)))
+        for name, value in validated.items():
+            setattr(self, name, value)
+
     def reset_controller_state(self) -> None:
         """Clear controller memory before a new independent control segment."""
-        return
-
-    def reset_observations(self) -> None:
-        """Discard estimator evidence at an execution boundary (optional)."""
-        return
-
-    def observe_dynamics(self, subsystem, observation) -> None:
-        """Observe a completed hardware step; never called from command evaluation."""
         return
 
     def set_model_profile(self, model) -> None:
@@ -57,7 +113,9 @@ class ControllerTemplate(ABC):
             return v
         return dict(schema_version=1, controller=self.registry_name,
                     implementation=f'{type(self).__module__}.{type(self).__qualname__}',
+                    tuning_schema=self.tuning_schema(),
                     model_profile_sha256=getattr(self, 'model_profile_sha256', ''),
+                    active_model_revision=getattr(self,'active_model_revision',0),
                     parameters={name: value(getattr(self, name)) for name in self.configuration_fields})
 
     @abstractmethod
@@ -68,6 +126,7 @@ class ControllerTemplate(ABC):
         target_vel: np.ndarray,
         target_acc: np.ndarray,
         dt: float,
+        *, feedback=None,
     ) -> np.ndarray:
         raise NotImplementedError
 
@@ -80,41 +139,6 @@ class ControllerTemplate(ABC):
         dq_ref: np.ndarray,
         ddq_ref: np.ndarray,
         dt: float,
+        *, feedback=None,
     ) -> np.ndarray:
         raise NotImplementedError
-
-
-def bounded_integral_control(evaluate, integral, gains, limits, lower, upper, dt):
-    """Evaluate at accepted integral state; reject increments worsening saturation.
-
-    Compare changes in actual body wrench, not world-coordinate error: rotations
-    and inertia couple integral channels to actuator limits. The export remains
-    the sole source of controller equations. ``evaluate(buffer, dt)`` returns
-    raw wrench and next integral state.
-    """
-    if not np.isfinite(dt) or dt <= 0:
-        raise ValueError('controller dt must be finite and positive')
-
-    def checked(buffer, step):
-        wrench, next_buffer = evaluate(buffer, step)
-        wrench = np.asarray(wrench, dtype=float).reshape(-1)
-        next_buffer = np.asarray(next_buffer, dtype=float).reshape(-1)
-        if wrench.shape != (6,) or next_buffer.shape != (6,) or not np.isfinite(
-                np.r_[wrench, next_buffer]).all():
-            raise ValueError('controller returned invalid wrench or integral state')
-        return wrench, next_buffer
-
-    if not np.any(gains):
-        # No latent integral history while integral feedback is disabled.
-        buffer = np.zeros(6)
-        wrench, _ = checked(buffer, 0.)
-        return np.clip(wrench, lower, upper), buffer
-    buffer = np.clip(np.asarray(integral, dtype=float), -limits, limits)
-    old_wrench, _ = checked(buffer, 0.)
-    _, candidate = checked(buffer, dt)
-    candidate = np.clip(candidate, -limits, limits)
-    new_wrench, _ = checked(candidate, 0.)
-    excess = new_wrench - np.clip(new_wrench, lower, upper)
-    if np.any(excess * (new_wrench - old_wrench) > 0):
-        return np.clip(old_wrench, lower, upper), buffer.copy()
-    return np.clip(new_wrench, lower, upper), candidate.copy()

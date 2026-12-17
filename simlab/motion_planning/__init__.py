@@ -7,8 +7,15 @@ algorithm produced.
 """
 
 from simlab.motion_planning.result import MotionPlanKind, MotionPlanResult
+from simlab.motion_planning.whole_body import (
+    WholeBodyLimits, WholeBodyPlanningRequest, WholeBodyReference, ToolPositionConstraint,
+)
 
 __all__ = [
     "MotionPlanKind",
     "MotionPlanResult",
+    "WholeBodyLimits",
+    "WholeBodyPlanningRequest",
+    "WholeBodyReference",
+    "ToolPositionConstraint",
 ]

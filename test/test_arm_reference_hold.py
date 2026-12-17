@@ -8,10 +8,12 @@ from simlab.robot import Robot, ControlMode
 
 def robot_fixture():
     robot = Robot.__new__(Robot)
+    robot.node = Mock()
+    robot.node.get_clock().now().nanoseconds = time.monotonic_ns()
     state = dict(status='active', q=[3., .7, .4, 2.], dq=[0.]*4,
                  grasper_q=[.001], grasper_qdot=[0.], dt=.01, sim_time=1.)
     robot.get_state = lambda: state
-    robot.execution_gate = SimpleNamespace(ready=lambda: True, allows_output=lambda part: True)
+    robot.execution_gate = SimpleNamespace(ready=lambda: True, allows_output=lambda part=None: True)
     controller = SimpleNamespace(arm_controller=Mock(return_value=[.1]*5),
         vehicle_controller=Mock(), reset_controller_state=Mock())
     robot.controller_instance = lambda name: controller
@@ -25,6 +27,21 @@ def robot_fixture():
         setattr(robot, method, Mock())
     robot.authorize_motion = Mock(return_value=True)
     return robot, controller, state
+
+
+def test_whole_body_hold_preserves_measured_attitude_and_holds_arm():
+    robot, _, state = robot_fixture()
+    state['pose'] = [1., 2., 3., .12, -.08, .7]
+    robot.arm = SimpleNamespace()
+    robot.enable_planner_output = Mock()
+    robot.hold_pose_with_feedback(preserve_attitude=True)
+    np.testing.assert_array_equal(robot.pose_command, state['pose'])
+    np.testing.assert_array_equal(robot.arm.q_command, state['q'])
+    np.testing.assert_array_equal(robot.body_vel_command, np.zeros(6))
+    # Existing vehicle-only navigation retains its level-attitude behavior.
+    robot.hold_pose_with_feedback()
+    assert robot.pose_command[3:5] == [0., 0.]
+    assert state['pose'][3:5] == [.12, -.08]
 
 
 def replay_fixture(robot):

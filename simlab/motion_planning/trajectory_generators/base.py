@@ -54,9 +54,43 @@ class VehicleTrajectoryGeneratorTemplate(ABC):
         pass
 
     @abstractmethod
-    def update(self, yaw_blend_factor: float):
+    def install_pose_calculation(self, prepared) -> None:
+        """Install one checked pose timeline without starting its execution clock."""
+        pass
+
+    @abstractmethod
+    def reference_at(self, elapsed: float):
+        """Read one complete pose/twist/acceleration sample at owner-supplied time.
+
+        The execution owner supplies elapsed time. Implementations must not
+        advance time by a callback count, wall clock, or independent timer.
+        """
         pass
 
     @abstractmethod
     def close(self) -> None:
+        pass
+
+
+class WholeBodyTrajectorySamplerTemplate(ABC):
+    """Evaluate the same continuous reference that was validated by the planner.
+
+    The source solver/library owns interpolation and derivative mathematics.
+    Implementations are read-only and use the request's world frame, body FRD
+    derivatives and declared joint order. Execution supplies one elapsed time.
+    """
+
+    @property
+    @abstractmethod
+    def duration(self) -> float:
+        pass
+
+    @abstractmethod
+    def sample(self, time_from_start: float):
+        """Return one WholeBodyReference for 0 <= time_from_start <= duration.
+
+        Evaluation outside the domain must raise ValueError. At duration the
+        trajectory must provide a complete stationary endpoint for final hold.
+        Repeated sampling at a time must not advance the trajectory.
+        """
         pass

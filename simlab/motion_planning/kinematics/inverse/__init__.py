@@ -7,14 +7,10 @@ from .arm import ManipulatorPositionIK
 DEFAULT_IK_CLASSES = [EndpointIK, ManipulatorPositionIK]
 
 
-def ik_class(name, *, capability=None, task=None):
-    """Typed capability selection; task is retained for existing Python callers."""
-    if capability is None:
-        capability = IKCapability(task)
+def ik_class(name, *, capability: IKCapability):
+    """Select an implementation with the explicitly requested capability."""
     if not isinstance(capability, IKCapability):
         raise TypeError('capability must be IKCapability')
-    if task is not None and IKCapability(task) != capability:
-        raise ValueError('Conflicting IK capability and task')
     names = [cls.registry_name for cls in DEFAULT_IK_CLASSES]
     if len(set(names)) != len(names):
         raise ValueError('Duplicate IK registry names')

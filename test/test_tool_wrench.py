@@ -5,14 +5,14 @@ import pytest
 from scipy.spatial.transform import Rotation
 from simlab.motion_planning.kinematics.forward import load_forward_kinematics
 from simlab.motion_planning.kinematics.forward.tool_wrench import ToolWrenchMapper
-from simlab.uvms_parameters_sim import ReachParams
+from simlab.controller_profiles import ARM_DEFAULTS
 from simlab.disturbance_waveforms import parse_args, display_channels
 
 
 @pytest.fixture
 def mapper():
     root = Path(__file__).parents[1]/'resource'
-    return ToolWrenchMapper(root, ReachParams.base_T0_new, ReachParams.tipOffset)
+    return ToolWrenchMapper(root, ARM_DEFAULTS.base_T0_new, ARM_DEFAULTS.tipOffset)
 
 
 def test_export_matches_ik_and_physical_velocity(mapper):
