@@ -253,4 +253,3 @@ class OgesControllerBase(ControllerTemplate):
         policy = (self.arm_nominal_policy if self.disturbance_mode != 'none' and not disturbance_args
                   else self.arm_policy)
         return self._evaluate_policy('arm', arm_policy_args + disturbance_args, policy=policy)
-

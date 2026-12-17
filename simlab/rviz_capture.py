@@ -383,4 +383,3 @@ class RecordingMenu:
             self.menu.setVisible(handle, visible)
         self.menu.reApply(self.server)
         self.server.applyChanges()
-

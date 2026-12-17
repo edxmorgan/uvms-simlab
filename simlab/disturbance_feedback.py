@@ -89,4 +89,3 @@ def disturbance_component(snapshot, index, *, age=0.):
         return math.nan, math.nan, snapshot['component_status'][index]
     return (snapshot['mean'][index], math.sqrt(snapshot['covariance'][index][index]),
             'estimate valid')
-
