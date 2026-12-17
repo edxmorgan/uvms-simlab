@@ -25,7 +25,6 @@ set(msg_files
   "msg/DisturbanceRunStatus.msg"
   "msg/TaskWrenchEstimate.msg"
   "msg/ControllerPerformance.msg"
-  "msg/LyapunovDiagnostics.msg"
   "msg/ReferenceTargets.msg"
 )
 

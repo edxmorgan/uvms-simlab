@@ -99,7 +99,6 @@ class BagRecorder(Node):
             self._topics.extend(self._clock_topic_specs())
         self._topics.extend(self._desired_target_topic_specs(robot_prefixes))
         self._topics.extend(self._controller_trace_topic_specs(robot_prefixes))
-        self._topics.extend(self._lyapunov_topic_specs(robot_prefixes))
         self._topics.extend(self._disturbance_topic_specs(robot_prefixes))
         self._topics.extend(self._evaluation_trace_topic_specs(robot_prefixes))
 
@@ -161,15 +160,6 @@ class BagRecorder(Node):
             TopicSpec(f"/{prefix}/controller/context", String, "std_msgs/msg/String", transient_local_qos()),
             TopicSpec(f"/{prefix}/replay/session", String, "std_msgs/msg/String", 100),
             TopicSpec(f"/{prefix}/performance/kinematics", String, "std_msgs/msg/String", 10))]
-
-    @staticmethod
-    def _lyapunov_topic_specs(robot_prefixes):
-        from simlab.msg import LyapunovDiagnostics
-        return [spec for prefix in robot_prefixes for spec in (
-            TopicSpec(f"/{prefix}/controller/lyapunov", LyapunovDiagnostics,
-                      "simlab/msg/LyapunovDiagnostics", 256),
-            TopicSpec(f"/{prefix}/controller/lyapunov_configuration", String,
-                      "std_msgs/msg/String", transient_local_qos()))]
 
     @staticmethod
     def _evaluation_trace_topic_specs(robot_prefixes: List[str]) -> List[TopicSpec]:

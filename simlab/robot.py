@@ -46,7 +46,6 @@ from control_msgs.msg import DynamicInterfaceGroupValues
 from std_msgs.msg import Float64MultiArray
 from simlab.controller_msg import arm_effort_message, vehicle_wrench_message, vehicle_pwm_message
 from simlab.controller_trace import ControllerTrace, encode as encode_controller_record
-from simlab.lyapunov_diagnostics import LyapunovRecorder
 from simlab.controllers import DEFAULT_CONTROLLER_CLASSES
 from simlab.controllers.base import paired_control
 from simlab.dynamics_profiles import (
@@ -682,7 +681,6 @@ class Robot(Base):
         self.body_acc_command = [0.0]*6
         self.performance_metrics = ControllerPerformanceMetrics()
         self.controller_trace = ControllerTrace(self.node, self.prefix)
-        self.lyapunov_recorder = LyapunovRecorder(self.node, self.prefix)
         self.performance_publisher = self.node.create_publisher(
             ControllerPerformance,
             f"/{self.prefix}/performance/controller",
@@ -2079,12 +2077,6 @@ class Robot(Base):
             metrics = metrics_owner.snapshot()
             observers.run('metrics publication', self._publish_controller_performance_metrics,
                           metrics, logger=logger)
-        pending_lyapunov = getattr(self, '_pending_lyapunov', None)
-        self._pending_lyapunov = None
-        if pending_lyapunov is not None:
-            observers.run('Lyapunov diagnostics', self.lyapunov_recorder.publish,
-                **pending_lyapunov, command_stamp_ns=issued.command_stamp_ns,
-                published_command=list(wrench_body_6)+list(arm_effort_5), logger=logger)
         committed = self._issued_reference
         reference_pub = getattr(self, 'reference_pub', None)
         if (reference_pub is not None and committed.active
@@ -2196,33 +2188,10 @@ class Robot(Base):
 
     # ForwardCommandController
     def _paired_control(self, vehicle_fn, arm_fn, **kwargs):
-        """Keep one evaluation attached to its resulting command publication."""
+        """Measure the time spent computing paired commands."""
         started_ns = time.perf_counter_ns()
         try:
-            self._pending_lyapunov = None
-            owner = getattr(vehicle_fn, '__self__', None)
-            try:
-                return paired_control(vehicle_fn, arm_fn, **kwargs)
-            finally:
-                joint_owner = (owner is getattr(arm_fn, '__self__', None)
-                               and callable(getattr(owner, 'whole_body_controller', None)))
-                evaluation = getattr(owner, 'last_evaluation', None) if joint_owner else None
-                recorder = getattr(self, 'lyapunov_recorder', None)
-                if evaluation is not None and recorder is not None:
-                    feedback = kwargs.get('feedback') or {}
-                    record = dict(owner=owner, evaluation=evaluation,
-                        control_stamp_ns=feedback.get('control_time_ns', 0),
-                        feedback_stamp_ns=getattr(self, '_control_feedback_stamp_ns', None),
-                        interval_sec=kwargs['dt'])
-                    if evaluation['valid']:
-                        self._pending_lyapunov = record
-                    else:
-                        # Publish a failed solve before the fault handler issues a stop.
-                        # An observer failure must never replace the controller error.
-                        try:
-                            recorder.publish(**record, command_stamp_ns=0)
-                        except Exception as error:
-                            self.node.get_logger().error(f'Lyapunov failure telemetry: {error}')
+            return paired_control(vehicle_fn, arm_fn, **kwargs)
         finally:
             self._control_cycle_model_selection_duration_ns = (
                 getattr(self, '_control_cycle_model_selection_duration_ns', 0)
@@ -4279,7 +4248,6 @@ class Robot(Base):
         self._control_interval = now - previous
         self._control_ros_stamp_ns = ros_now_ns
         self._in_control_cycle = True
-        self._pending_lyapunov = None
         self._pending_issued_reference = None
         self._control_feedback_state = None
         self._reference_world_pose = None
@@ -4298,7 +4266,6 @@ class Robot(Base):
             Robot.stop_on_control_fault(self, error)
         finally:
             self._in_control_cycle = False
-            self._pending_lyapunov = None
             self._pending_issued_reference = None
 
     def stop_on_control_fault(self, reason):

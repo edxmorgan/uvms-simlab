@@ -1,5 +1,4 @@
 """SimLab transport for the unified QP with both original CLF conditions."""
-import time
 import numpy as np
 from scipy.linalg import block_diag
 from scipy.spatial.transform import Rotation
@@ -41,8 +40,6 @@ class OgesCombinedController(OgesControllerBase):
     def __init__(self, node, arm_dof=4, robot_prefix=''):
         self._policy_cache = {}
         super().__init__(node, arm_dof, robot_prefix)
-        self.last_diagnostics = None
-        self.last_evaluation = None
         self._previous_effort = None
 
     def apply_gains(self, gains):
@@ -76,14 +73,10 @@ class OgesCombinedController(OgesControllerBase):
         self.decrease, self.optimization = decrease, optimization
 
     def reset_controller_state(self):
-        self.last_diagnostics = None
-        self.last_evaluation = None
         self._previous_effort = None
 
     def whole_body_controller(self, state, target_pos, target_vel, target_acc,
                               q, q_dot, q_ref, dq_ref, ddq_ref, dt, *, feedback=None):
-        self.last_diagnostics = None
-        self.last_evaluation = None
         if not np.isfinite(dt) or dt <= 0:
             raise ValueError('OGES combined dt must be finite and positive')
         x = self.vector(state, 12, 'vehicle state')
@@ -164,29 +157,14 @@ class OgesCombinedController(OgesControllerBase):
             center = np.linalg.solve(new_metric, metric@preferred)
             args['effort_metric'] = new_metric
             args['preferred_offset'] = args['preferred_offset'] + center-preferred
-        self.last_diagnostics = None
-        started = time.perf_counter()
-        self.last_evaluation = dict(inputs=args, valid=False, status='evaluation started')
-        if np.any(slew > 0):
-            self.last_evaluation['configuration_inputs'] = dict(args,
-                lower=np.r_[self.blue.u_min,self.arm_u_min],
-                upper=np.r_[self.blue.u_max,self.arm_u_max])
         try:
             result = self.uvms_policy(**args)
         except Exception as exc:
-            self.last_evaluation.update(status=str(exc),
-                duration_sec=time.perf_counter()-started)
             raise ValueError(f'OGES combined: solver evaluation failed: {exc}') from exc
         command = np.asarray(result['command'], dtype=float).ravel()
-        self.last_evaluation['duration_sec'] = time.perf_counter()-started
         if command.shape != (7+n,) or not np.isfinite(command).all():
-            self.last_evaluation['status'] = 'invalid bounded CLF output'
             raise ValueError('OGES combined: invalid bounded CLF output')
         self._previous_effort = command[:6+n].copy()
-        self.last_diagnostics = {key: np.asarray(value, dtype=float).copy()
-                                 for key, value in result.items() if key != 'command'}
-        self.last_evaluation.update(valid=True, status='success',
-            diagnostics=self.last_diagnostics, command=command)
         return command[:6], command[6:]
 
 

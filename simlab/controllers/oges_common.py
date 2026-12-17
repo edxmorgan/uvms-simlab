@@ -106,7 +106,6 @@ class OgesControllerBase(ControllerTemplate):
             raise ImportError(
                 "Unified OGES requires the optional 'namor' dependency."
             ) from NAMOR_IMPORT_ERROR
-        self.last_diagnostics_by_component = {}
 
         self.arm_oges = OGES(n_dof=self.arm_dof, use_jit=True, solver_backend=self.solver_backend)
         self.arm_policy = self.arm_oges.manipulator_policy(disturbance_aware=self.disturbance_mode != "none")
@@ -205,11 +204,6 @@ class OgesControllerBase(ControllerTemplate):
             raise ValueError(
                 f'OGES {subsystem}: invalid bounded CLF output '
                 '(invalid inputs, actuator bounds, or numerical solver failure)')
-        if len(result) >= 5:
-            self.last_diagnostics_by_component[subsystem] = {
-                key: np.asarray(result[index], dtype=float).copy()
-                for index, key in enumerate(('lyapunov', 'decrease_residual',
-                                            'bound_violation', 'correction_norm'), start=1)}
         return command
 
     def vehicle_controller(self, *args, **kwargs):
