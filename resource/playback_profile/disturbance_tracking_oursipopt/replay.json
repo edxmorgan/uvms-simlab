@@ -118,7 +118,7 @@
     "enabled": false
   },
   "source": {
-    "bag": "/home/mr-robot/ros_ws/recordings/20261205_112454_329561_0f53b8aa/mcap",
+    "bag": "recordings/20261205_112454_329561_0f53b8aa/mcap",
     "robot_prefix": "robot_1_",
     "topic": "dynamic_joint_states",
     "start_time_sec": 0.0,
