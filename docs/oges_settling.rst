@@ -75,33 +75,3 @@ already prepared instance; it never compiles a controller in a control or
 replay callback. Preparation times and controller switches are logged separately.
 Switch logs identify the previous and selected controller and activation time.
 The 0.5-second control-callback freshness limit is unchanged.
-
-Reproducible solver comparison
-------------------------------
-
-After sourcing the ROS workspace, export the simulator source plant functions
-and run the production adapters without a running ROS simulation::
-
-   python3 /home/mr-robot/sci_ws/Floating-KinDyn-Graph/usage/export_planning_models.py /tmp/whole-body-control-models
-   PYTHONPATH=$PWD:$PYTHONPATH OPENBLAS_NUM_THREADS=1 python3 tools/evaluate_combined_controller.py \
-       --models /tmp/whole-body-control-models --output /path/to/new/results --seconds 20 --rate 150
-
-The test compares ``OursQPOASES`` and ``OursIPOPT`` on point-to-point
-stabilization and smooth trajectory tracking, with identical model, gains,
-initial conditions, actuator limits, integration schedule, and references. It saves raw NPZ traces,
-effective configurations, RMS vehicle/joint/tool errors, effort and runtime
-metrics, and PDF/PNG plots. Both task and joint spaces are measured in each
-task. RMS values include the initial transient.
-
-The baseline starts at 4 m depth, below the source plant's 3 m surface-support
-transition. Before each run, the controller's equilibrium effort must give
-source-plant acceleration below ``1e-8``. A failed equilibrium check rejects the
-run. Testing near the surface requires a declared model-mismatch condition;
-the current Namor restoring export uses fully submerged buoyancy.
-
-The headless plant uses the exported unlocked independent vehicle/arm equations
-and a 30-newton thruster box after allocation. Allocation discrepancies are
-recorded. The grasper is held at its constant reference. The test excludes motor
-locks, EKF execution, external disturbance injection and physical interaction
-dynamics; it compares solver backends, not hardware performance.
-Recorded timing is warmed desktop wall time, not a real-time guarantee.
