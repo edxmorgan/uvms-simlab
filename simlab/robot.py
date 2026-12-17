@@ -927,6 +927,14 @@ class Robot(Base):
             arm_fn=arm_fn,
         )
 
+    def vehicle_controller_configuration_error(self, controller) -> str:
+        """Check estimator configuration before selecting a vehicle control law."""
+        registry = getattr(self, 'model_registry', None)
+        if (getattr(controller, 'disturbance_mode', None) in ('mean', 'aware')
+                and registry is not None and registry.mode_for(self) != 'disturbance_ekf'):
+            return 'This vehicle controller requires the disturbance EKF'
+        return ''
+
     def set_controller(self, name: str, activate: bool = True) -> bool:
         # Selection only binds an already prepared controller. Model/solver
         # construction must never occupy the control executor.
@@ -934,6 +942,10 @@ class Robot(Base):
             if name not in self._controllers:
                 raise ValueError(f"unknown controller '{name}'")
             spec = self._controllers[name]
+            next_controller = getattr(spec.arm_fn, '__self__', None)
+            reason = Robot.vehicle_controller_configuration_error(self, next_controller)
+            if reason:
+                raise ValueError(reason)
         except Exception as error:
             self.controller_selection_error = f"Cannot select {name}: {error}"
             self.node.get_logger().warn(self.controller_selection_error)
@@ -949,7 +961,6 @@ class Robot(Base):
         if activate and self.control_mode == ControlMode.REPLAY_SETTLE and name != "CmdReplay":
             self.cancel_replay_settle(mark_failed=True)
             self.control_mode = ControlMode.PLANNER
-        next_controller = getattr(spec.arm_fn, "__self__", None)
         if previous_controller is not next_controller:
             metrics = getattr(self, 'performance_metrics', None)
             if metrics is not None:

@@ -910,6 +910,10 @@ class UVMSBackendCore:
             feedback = robot.controller_instance(controller.feedback_controller_name())
             if feedback is None or robot._controller_is_replay(feedback):
                 return False, 'requested feedback controller is unavailable'
+            if controller.vehicle_subsystem_mode() in ('track_reference', 'hold_initial'):
+                reason = Robot.vehicle_controller_configuration_error(robot, feedback)
+                if reason:
+                    return False, reason
 
         robot._hold_after_arm_replay = False
         if not robot.activate_cmd_replay_controller():

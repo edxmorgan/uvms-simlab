@@ -299,3 +299,30 @@ def test_hardware_gripper_smc_reduces_noise_without_changing_arm(monkeypatch):
             ref = q.copy(); ref[4] += error
             effort = tuned.arm_controller(q, np.zeros(5), ref, np.zeros(5), np.zeros(5), .005)
             assert effort[4] * error > 0
+
+
+def test_incompatible_controller_selection_preserves_the_running_controller():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from simlab.robot import Robot
+
+    class DisturbanceController:
+        disturbance_mode = 'aware'
+
+        def arm_controller(self):
+            pass
+
+    controller = DisturbanceController()
+    robot = SimpleNamespace(
+        _controllers={'OursAwareQPOASES': SimpleNamespace(arm_fn=controller.arm_controller)},
+        model_registry=SimpleNamespace(mode_for=lambda _: 'kinematic_kalman'),
+        node=Mock(), controller_name='PID',
+        vehicle_controller_fn=Mock(), arm_controller_fn=Mock(),
+        reset_vehicle_command_yaw_memory=Mock(),
+    )
+    before = robot.vehicle_controller_fn, robot.arm_controller_fn
+    assert not Robot.set_controller(robot, 'OursAwareQPOASES')
+    assert 'requires the disturbance EKF' in robot.controller_selection_error
+    assert robot.controller_name == 'PID'
+    assert (robot.vehicle_controller_fn, robot.arm_controller_fn) == before
+    robot.reset_vehicle_command_yaw_memory.assert_not_called()

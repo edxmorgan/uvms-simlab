@@ -136,7 +136,9 @@ validator. This applies to PID, InvDyn, SMC and the NAMOR adapters.
 A saved profile can be loaded with the ROS parameter
 `<robot_prefix><registry_name_lowercase>_profile` (for example,
 `robot_real_pid_profile` or `robot_real_oursqpoases_profile`). The optional controller
-still requires the separately installed private dependency.
+uses the separately installed Namor dependency. Vehicle controllers that use a
+disturbance mean or uncertainty require the active disturbance EKF. SimLab
+reports an incompatible selection before it replaces the running controller.
 
 The six NAMOR simulation controllers use arm-only normalized weights by default;
 no additional profile is required. Vehicle weights and hardware-profile tuning
