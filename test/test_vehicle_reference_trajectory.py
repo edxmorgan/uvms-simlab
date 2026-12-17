@@ -203,7 +203,7 @@ def test_vertical_and_stationary_goals_have_no_invented_heading(goal):
     np.testing.assert_allclose(sampler.sample(sampler.duration).vehicle_pose[:3], goal, atol=1e-12)
 
 
-@pytest.mark.parametrize('horizontal', [.000246, .010001])
+@pytest.mark.parametrize('horizontal', [.000246, .01])
 def test_arrival_resolution_does_not_force_turns_for_small_travel(horizontal):
     path = configurations([[0., 0., -1.], [-horizontal, 0., -1.2],
                            [-horizontal, 0., -1.4]], initial_yaw=.7, final_yaw=.7)
@@ -217,3 +217,16 @@ def test_arrival_resolution_does_not_force_turns_for_small_travel(horizontal):
     np.testing.assert_allclose(sampler.sample(sampler.duration).vehicle_pose[:3], path[-1, :3], atol=1e-12)
     assert any(np.linalg.norm(sampler.sample(t).vehicle_pose[:3]-path[1, :3]) < 1e-12
                for t in sampler.times)
+
+
+def test_path_heading_turns_before_a_goal_behind_the_vehicle():
+    path = configurations([[0., 0., -2.7], [-5.7, 0., -2.7]])
+    payload = calculate_vehicle_reference(settings(path), path, 'path_heading', ANGULAR,
+                                          horizontal_resolution_m=.01)
+    sampler = VehicleReferenceTrajectory(payload)
+    assert [phase['kind'] for phase in sampler.phases] == ['pose', 'translation', 'pose']
+    np.testing.assert_allclose(sampler.sample(sampler.times[1]).vehicle_pose[:3], path[0, :3])
+    transit = sampler.sample((sampler.times[1] + sampler.times[2]) / 2.)
+    assert transit.body_velocity[0] > 0.
+    np.testing.assert_allclose(transit.body_velocity[1:3], 0., atol=1e-12)
+    np.testing.assert_allclose(sampler.sample(sampler.duration).vehicle_pose, path[-1], atol=1e-12)

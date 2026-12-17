@@ -35,7 +35,14 @@ def controller_configuration(robot, request):
         if 'real' in robot.prefix and not gain_update:
             raise ValueError('runtime model configuration is simulation-only')
         if not gain_update and robot.status != 'inactive' and not robot.sim_reset_hold:
-            raise ValueError('controller configuration requires inactive or held robot')
+            gate = getattr(robot, 'execution_gate', None)
+            fully_paused = (
+                request.operation == 'set_model' and gate is not None
+                and {'vehicle', 'manipulator'} <= gate.paused_components
+                and not gate.authorized and not gate.releasing
+            )
+            if not fully_paused:
+                raise ValueError('controller configuration requires inactive or held robot')
         if getattr(robot, '_replay_reset_pending', False):
             raise ValueError('cannot configure while a replay reset response is pending')
         replay = robot.controller_instance('CmdReplay')
@@ -51,7 +58,7 @@ def controller_configuration(robot, request):
         elif request.operation == 'set_model':
             registry=getattr(robot,'model_registry',None)
             if registry is None:raise ValueError('Model changes require the shared active-model registry')
-            ok,message=registry.command(robot,'profile',request.model_profile)
+            ok,message=registry.set_profile(robot, request.model_profile)
             if not ok:raise ValueError(message)
             return json.dumps(dict(pending=True,message=message,active_model=registry.status(robot)),allow_nan=False)
         else:

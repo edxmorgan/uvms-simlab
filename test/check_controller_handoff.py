@@ -16,7 +16,7 @@ logpath=Path('/tmp/controller-handoff-interactive.log');log=logpath.open('w')
 args=['ros2','launch','ros2_control_blue_reach_5','robot_system_multi_interface.launch.py',
  'use_vehicle_hardware:=false','use_manipulator_hardware:=false','sim_robot_count:=1',
  'task:=interactive',f'arm_joint_locks:={locks}','gui:=false','launch_camera:=false',
- 'launch_voxelviz:=false','launch_plotjuggler:=false','vehicle_identifier_config:=off','arm_identifier_config:=off']
+ 'launch_voxelviz:=false','launch_plotjuggler:=false']
 p=subprocess.Popen(args,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
 rclpy.init();node=Node('controller_handoff_probe');status=[''];events=[];latencies={}
 def receive(msg):status[0]=msg.data;events.append(msg.data)

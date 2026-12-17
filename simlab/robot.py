@@ -2258,11 +2258,21 @@ class Robot(Base):
             if not getattr(self, '_feedback_fault', False):
                 self.node.get_logger().error(f"[{self.prefix}] Invalid feedback: {error}")
             self._feedback_fault = True
+            self._planning_velocity_window = None
             return
         self._feedback_fault = False
         self._state_epochs = epochs
         self._last_state_received = time.monotonic()
         self._state_stamp_ns = msg.header.stamp.sec*1_000_000_000+msg.header.stamp.nanosec
+        vehicle_epoch = epochs.get('vehicle')
+        if vehicle_epoch is not None and getattr(self, '_whole_body_configuration', None) is not None:
+            if getattr(self, '_planning_velocity_window', None) is None:
+                from simlab.whole_body_execution import PlanningVelocityWindow
+                self._planning_velocity_window = PlanningVelocityWindow()
+            self._planning_velocity_window.add(
+                self._state_stamp_ns, vehicle_epoch[0], self.body_vel, self.ned_pose)
+        else:
+            self._planning_velocity_window = None
         pending = getattr(self, '_state_feedback_pending', None)
         if pending is not None and pending['after_stamp_ns'] is not None:
             stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec

@@ -102,7 +102,6 @@ simlab_python_entrypoint(uvms_rl_tensorboard uvms_rl.scripts.tensorboard)
 
 install(
   DIRECTORY
-    resource/calibration_task
     resource/model_functions
     resource/whole_body
     resource/playback_profile
@@ -119,8 +118,6 @@ install(FILES package.xml DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_model_registry test/test_model_registry.py)
-  ament_add_pytest_test(test_model_calibration test/test_model_calibration.py)
-  ament_add_pytest_test(test_calibration_pid test/test_calibration_pid.py)
   ament_add_pytest_test(test_rviz_capture test/test_rviz_capture.py)
   ament_add_pytest_test(test_recording_coordinator test/test_recording_coordinator.py)
   ament_add_pytest_test(test_recording_records test/test_recording_records.py)

@@ -561,3 +561,38 @@ def test_startup_release_commits_before_plant_can_move_and_waits_to_start_clock(
     assert robot._pending_whole_body_reference is None
     assert robot._whole_body_motion['clock'] is None
     assert robot._whole_body_motion['previous'] is None
+
+
+def test_planning_velocity_window_accepts_noisy_hold_and_rejects_motion():
+    window = execution.PlanningVelocityWindow()
+    # Alternating rate noise exceeds the raw gate on every sample.
+    for i in range(101):
+        noisy = np.array([.008, 0., 0., 0., .01, 0.]) * (-1)**i
+        window.add(i * 10_000_000, 1, noisy, np.zeros(6))
+    state = dict(body_vel=noisy, dq=np.zeros(4))
+    assert not execution.measured_start_is_settled(state)
+    state = execution._with_settling_velocity(NS(_planning_velocity_window=window), state)
+    np.testing.assert_allclose(state['settling_body_vel'], 0., atol=1e-12)
+    assert execution.measured_start_is_settled(state)
+    state['body_vel'] = [.03, 0., 0., 0., 0., 0.]
+    assert not execution.measured_start_is_settled(state)
+
+    # A new simulation state cannot borrow old quiet samples.
+    drifting = np.array([.003, 0., 0., 0., 0., 0.])
+    window.add(1_010_000_000, 2, drifting, np.zeros(6))
+    assert window.summary() is None
+    for i in range(102, 202):
+        window.add(i * 10_000_000, 2, drifting, np.zeros(6))
+    state['body_vel'] = drifting
+    state = execution._with_settling_velocity(NS(_planning_velocity_window=window), state)
+    assert not execution.measured_start_is_settled(state)
+
+    # A move out and back can have zero net velocity and still exceed the pose budget.
+    for i in range(101):
+        pose = np.array([.006 * np.sin(np.pi * i / 100.), 0., 0., 0., 0., 0.])
+        velocity = np.array([.006 * np.pi * np.cos(np.pi * i / 100.), 0., 0., 0., 0., 0.])
+        window.add((202 + i) * 10_000_000, 3, velocity, pose)
+    state['body_vel'] = velocity
+    state = execution._with_settling_velocity(NS(_planning_velocity_window=window), state)
+    np.testing.assert_allclose(state['settling_body_vel'], 0., atol=1e-12)
+    assert not execution.measured_start_is_settled(state)

@@ -7,37 +7,36 @@ import time
 from rclpy.qos import QoSProfile,DurabilityPolicy
 from ros2_control_blue_reach_5.msg import ActiveModel
 from ros2_control_blue_reach_5.srv import SetActiveModel
-from bringup.model_store import (model_arrays,fresh_model,merge_report,
-                                read_store,write_store,store_path)
-from simlab.dynamics_profiles import NominalModel,load_robot_dynamics_profile
+from simlab.dynamics_profiles import (
+    NominalModel, load_robot_dynamics_profile, model_arrays, model_digest,
+)
+
+
+def new_model(prefix, hardware, profile, mode):
+    return dict(robot=prefix, hardware=hardware, revision=0, profile=deepcopy(profile),
+                sha256=model_digest(profile), state_estimator=mode)
 
 
 def packet(model):
     v,a,g=model_arrays(model['profile'])
     return ActiveModel(robot_prefix=model['robot'],revision=model['revision'],sha256=model['sha256'],
         state_estimator=model['state_estimator'],vehicle_parameters=v,arm_parameters=a,gripper_parameters=g,
-        vehicle_calibrated=model['calibrated']['vehicle'],arm_calibrated=model['calibrated']['arm'],
-        gripper_calibrated=model['calibrated']['gripper'],vehicle_hardware=model['hardware']['vehicle'],
-        arm_hardware=model['hardware']['manipulator'],vehicle_submerged_only=model.get('vehicle_submerged_only',False))
+        vehicle_hardware=model['hardware']['vehicle'], arm_hardware=model['hardware']['manipulator'])
 
 
 class ModelRegistry:
     def __init__(self,backend):
         self.backend,self.node=backend,backend.node
-        self.models={};self.pending={};self.jobs={};self.errors={};self.clients={};self.publishers={}
+        self.models={};self.jobs={};self.errors={};self.clients={};self.publishers={}
         self.closed=False
         self.checks={};self.last_check={}
-        initial=self.node.get_parameter_or('initial_active_models','[]')
-        initial=json.loads(getattr(initial,'value',initial))
         mode=self.node.get_parameter_or('state_estimator','kinematic_kalman')
         mode=str(getattr(mode,'value',mode))
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         for robot in backend.robots:
             hw={part:part not in robot.simulated_components for part in ('vehicle','manipulator')}
-            supplied=next((deepcopy(m) for m in initial if m['robot']==robot.prefix),None)
-            model=supplied or read_store(robot.prefix,hw) or fresh_model(robot.prefix,hw,load_robot_dynamics_profile('dory_alpha'))
-            model['state_estimator']=mode
-            self.models[robot.prefix]=model;self.pending[robot.prefix]={}
+            model = new_model(robot.prefix, hw, load_robot_dynamics_profile('dory_alpha'), mode)
+            self.models[robot.prefix]=model
             self.publishers[robot.prefix]=self.node.create_publisher(ActiveModel,'/active_model/'+robot.prefix,qos)
             self.clients[robot.prefix]=[self.node.create_client(SetActiveModel,'/'+robot.prefix+'set_'+part+'_model')
                                         for part in ('vehicle','arm')]
@@ -65,12 +64,6 @@ class ModelRegistry:
     def mode_for(self,robot):
         return self.models[robot.prefix]['state_estimator']
 
-    def offer_report(self,robot,report):
-        # Validate identity/provenance before exposing Apply. Native prepare
-        # independently checks physical admissibility of the merged model.
-        merge_report(self.models[robot.prefix],report)
-        self.pending[robot.prefix][report['subsystem']]=deepcopy(report)
-
     def status(self,robot):
         m=deepcopy(self.models[robot.prefix]);job=self.jobs.get(robot.prefix)
         v,a,g=model_arrays(m['profile'])
@@ -78,43 +71,21 @@ class ModelRegistry:
         for j in range(4):arm += [a[j]]+a[4+3*j:7+3*j]+a[16+6*j:22+6*j]+[a[40+j],a[44+j]]
         return dict(ready=robot.active_model_ready,phase=job['phase'] if job else 'active',
             error=self.errors.get(robot.prefix,''),revision=m['revision'],sha256=m['sha256'],
-            state_estimator=m['state_estimator'],calibrated=m['calibrated'],sources=m['sources'],
-            store_file=str(store_path(robot.prefix,hardware=m['hardware'])),parameters=dict(vehicle=v[:27],arm=arm,gripper=g),
-            pending={k:dict(report_file=r.get('report_file',''),session_id=r.get('session_id',''))
-                     for k,r in self.pending[robot.prefix].items()})
+            state_estimator=m['state_estimator'],
+            parameters=dict(vehicle=v[:27],arm=arm,gripper=g))
 
-    def command(self,robot,action,value='all'):
-        if action=='model_status':return True,json.dumps(self.status(robot),allow_nan=False)
-        if action=='import':
-            paths=json.loads(value)
-            if not isinstance(paths,list) or not paths:raise ValueError('Select validated calibration reports')
-            reports=[json.loads(Path(p).expanduser().read_text()) for p in paths]
-            # All-or-nothing import; this does not apply a model.
-            for report in reports:merge_report(self.models[robot.prefix],report)
-            for report in reports:self.offer_report(robot,report)
-            return True,'Validated reports imported; select Apply validated models'
-        if robot.prefix in self.jobs:return False,'Wait for the active model transaction to finish'
-        calibration=getattr(self.backend,'model_calibration',None)
-        if calibration and robot.prefix in calibration.sessions:return False,'Finish or cancel calibration before changing the active model'
-        target=deepcopy(self.models[robot.prefix])
-        if action=='apply':
-            reports=self.pending[robot.prefix]
-            selected=list(reports) if value=='all' else [value]
-            if not selected or any(k not in reports for k in selected):return False,'No new validated calibration is available to apply'
-            for group in selected:target=merge_report(target,reports[group])
-        elif action in ('kalman','ekf'):
-            target['state_estimator']='disturbance_ekf' if action=='ekf' else 'kinematic_kalman'
-        elif action=='profile':
-            path=Path(value).expanduser()
-            profile=json.loads(path.read_text()) if path.exists() else load_robot_dynamics_profile(value)
-            if 'profile' in profile:profile=profile['profile']
-            target=fresh_model(robot.prefix,target['hardware'],profile)
-        else:return False,'Unknown active model command'
-        if target['state_estimator']=='disturbance_ekf':
-            if not all(target['calibrated'].values()):return False,'Calibrate and apply vehicle, arm and gripper before enabling EKF'
-            if target['hardware']['manipulator']:return False,'Physical arm EKF state feedback is not yet qualified; its active model can still be updated in Kalman mode'
-        self.begin(robot,target)
-        return True,'Active model update requested; commands stopped until every consumer acknowledges the same version'
+    def set_profile(self, robot, value):
+        """Apply a nominal profile through the shared model transaction."""
+        if robot.prefix in self.jobs:
+            return False, 'Wait for the active model transaction to finish'
+        path = Path(value).expanduser()
+        profile = json.loads(path.read_text()) if path.exists() else load_robot_dynamics_profile(value)
+        if 'profile' in profile:
+            raise ValueError('Select a standalone nominal dynamics profile')
+        current = self.models[robot.prefix]
+        target = new_model(robot.prefix, current['hardware'], profile, current['state_estimator'])
+        self.begin(robot, target)
+        return True, 'Active model update requested; commands stopped until every consumer acknowledges the same version'
 
     def begin(self,robot,target):
         if robot.prefix in self.jobs:raise ValueError('Model transaction is already in progress')
@@ -200,19 +171,14 @@ class ModelRegistry:
                     self._set_controllers(robot,job['target'])
                     self._send(job,'commit');continue
                 model=job['target']
-                model['store_file']=write_store(model,expected_revision=job['old']['revision'])
                 self.models[prefix]=model
-                # No command can use this revision before both native commits
-                # and durable persistence have succeeded.
+                # Both native consumers acknowledged this revision.
                 robot.active_model_ready=True;robot.active_model_updating=False
                 self.publishers[prefix].publish(packet(model))
                 self.jobs.pop(prefix,None)
                 if job['rollback']:self.errors[prefix]='Update rejected; previous model restored: '+job['error']
                 else:
                     self.errors.pop(prefix,None)
-                    for g in list(self.pending[prefix]):
-                        if model['sources'].get(g,{}).get('session_id')==self.pending[prefix][g].get('session_id'):
-                            self.pending[prefix].pop(g)
                 if hasattr(robot,'_record_controller_context'):robot._record_controller_context()
                 self.node.get_logger().info(f'Active model {prefix}: revision={model["revision"]} mode={model["state_estimator"]} SHA256={model["sha256"]}')
             except Exception as error:

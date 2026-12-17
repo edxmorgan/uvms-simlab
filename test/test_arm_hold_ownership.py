@@ -40,7 +40,8 @@ def test_hold_survives_timer_until_explicit_valid_target():
     InteractiveMarkerFeedback.MOUSE_DOWN,InteractiveMarkerFeedback.MOUSE_UP,
     InteractiveMarkerFeedback.BUTTON_CLICK,InteractiveMarkerFeedback.MENU_SELECT])
 def test_non_motion_feedback_does_not_release_hold(event):
-    ui=SimpleNamespace(uvms_backend=SimpleNamespace(set_task_target_arm_base=Mock()))
+    ui=SimpleNamespace(uvms_backend=SimpleNamespace(
+        set_task_target_arm_base=Mock(), target_arm_base_endeffector_pose=Pose()), server=Mock())
     InteractiveControlsNode.arm_base_task_marker_processFeedback(ui,
         InteractiveMarkerFeedback(event_type=event))
     ui.uvms_backend.set_task_target_arm_base.assert_not_called()
@@ -51,6 +52,7 @@ def test_pose_feedback_still_submits_explicit_target():
     ui=SimpleNamespace(uvms_backend=backend,sync_endeffector_world_marker_pose=Mock(),
         get_logger=Mock(return_value=Mock()))
     event=InteractiveMarkerFeedback(event_type=InteractiveMarkerFeedback.POSE_UPDATE)
+    event.pose.position.z = .05
     InteractiveControlsNode.arm_base_task_marker_processFeedback(ui,event)
     backend.set_task_target_arm_base.assert_called_once_with(backend.robot_selected,event.pose, notify_view=False)
     ui.sync_endeffector_world_marker_pose.assert_not_called()

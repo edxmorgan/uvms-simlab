@@ -17,7 +17,7 @@ class LowLevelPidController(ControllerTemplate):
                      for name in ('kp', 'ki', 'kd', 'arm_kp', 'arm_ki', 'arm_kd')}
     integral_fields = {'ki': 'vehicle_pid_i_buffer', 'arm_ki': 'arm_pid_i_buffer'}
     attitude_error = 'so3_log_body'
-    configuration_fields = ('calibration_feedback_only', 'attitude_error', 'kp', 'ki', 'kd', 'vehicle_i_limit', 'arm_kp', 'arm_ki',
+    configuration_fields = ('attitude_error', 'kp', 'ki', 'kd', 'vehicle_i_limit', 'arm_kp', 'arm_ki',
                             'arm_kd', 'arm_u_min', 'arm_u_max',
                             'vehicle_model_params', 'arm_model_params', 'uv_u_min', 'uv_u_max')
 
@@ -57,7 +57,6 @@ class LowLevelPidController(ControllerTemplate):
             "arm_u_min",
         )
         self.arm_model_params = self.arm_params.sim_p
-        self.calibration_feedback_only = False
         self.initialize_tuning()
         self.node.get_logger().info(
             f"PID params for {self.robot_prefix or 'default'}: "
@@ -89,8 +88,7 @@ class LowLevelPidController(ControllerTemplate):
         if not np.isfinite(dt) or dt <= 0:
             raise ValueError('controller dt must be finite and positive')
         command, integral = self.uv_pid_controller(
-            (np.zeros_like(np.asarray(self.vehicle_model_params, dtype=float))
-             if getattr(self, "calibration_feedback_only", False) else self.vehicle_model_params), self.kp, self.ki, self.kd,
+            self.vehicle_model_params, self.kp, self.ki, self.kd,
             ca.DM(buf), ca.DM(state), ca.DM(target_pos), ca.DM(target_vel),
             float(dt),
             self.vehicle_i_limit, self.uv_u_min, self.uv_u_max)
@@ -130,8 +128,7 @@ class LowLevelPidController(ControllerTemplate):
             float(dt),
             ca.DM(self.arm_u_max),
             ca.DM(self.arm_u_min),
-            ca.DM(np.zeros_like(np.asarray(self.arm_model_params, dtype=float))
-                  if getattr(self, "calibration_feedback_only", False) else self.arm_model_params),
+            ca.DM(self.arm_model_params),
         )
 
         command = self.arm_vector(u_sat, 'arm effort')

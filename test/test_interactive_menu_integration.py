@@ -272,7 +272,7 @@ def test_scene_reset_syncs_marker_poses_and_cloud_frames(ui):
     assert ui.server.applyChanges.called
 
 
-@pytest.mark.parametrize('event', [0, 2, 3, 4, 5])
+@pytest.mark.parametrize('event', [0, 2, 3, 4])
 def test_task_marker_non_pose_events_do_not_restore_stale_goals(ui, event):
     from visualization_msgs.msg import InteractiveMarkerFeedback
     assert event != InteractiveMarkerFeedback.POSE_UPDATE
@@ -342,7 +342,7 @@ def test_task_feedback_uses_world_pose_without_other_robot_transform(ui):
     msg = InteractiveMarkerFeedback()
     msg.event_type = msg.POSE_UPDATE
     msg.header.frame_id = 'world'
-    msg.pose = backend.target_world_endeffector_pose
+    msg.pose.position.x = 4.
     UI.world_task_marker_processFeedback(ui, msg)
     backend.set_task_target_world.assert_called_once_with(backend.robot_selected, msg.pose, notify_view=False)
     backend.robot_selected.try_transform_pose.assert_not_called()
@@ -653,3 +653,58 @@ def test_heading_api_rejects_nonboolean_without_mutation():
     assert not Backend.set_robot_ik_align_vehicle_heading(backend, robot, 'on')[0]
     assert not robot.ik_align_vehicle_heading
     backend._notify_state_changed.assert_not_called()
+
+
+def test_vehicle_drag_updates_backend_without_echoing_intermediate_marker_poses(ui):
+    import copy
+    from geometry_msgs.msg import Pose
+    from rclpy.clock import Clock
+    from simlab.interactive_control import TargetMarkerServer
+    from visualization_msgs.msg import InteractiveMarker, InteractiveMarkerFeedback
+
+    node = Mock()
+    node.get_clock.return_value = Clock()
+    server = TargetMarkerServer(node, 'target_drag_test')
+    ui.server = server
+    backend = ui.uvms_backend
+    backend.target_vehicle_pose = Pose()
+
+    def accept(robot, pose, *, notify_view):
+        backend.target_vehicle_pose = copy.deepcopy(pose)
+        backend.target_vehicle_pose.position.z = max(-2., pose.position.z)
+        return True, 'accepted'
+
+    backend.set_vehicle_target.side_effect = accept
+    marker = InteractiveMarker(name='uv_marker')
+    marker.header.frame_id = 'world'
+    server.insert(marker)
+    server.setCallback(marker.name, lambda feedback: UI.vehicle_marker_processFeedback(ui, feedback))
+    server.applyChanges()
+    server.update_pub.publish.reset_mock()
+    server.processFeedback(InteractiveMarkerFeedback(
+        marker_name=marker.name, event_type=InteractiveMarkerFeedback.MOUSE_DOWN))
+
+    for depth in (-.01, -.05, -.12):
+        feedback = InteractiveMarkerFeedback(marker_name=marker.name, event_type=InteractiveMarkerFeedback.POSE_UPDATE)
+        feedback.pose.position.z = depth
+        server.processFeedback(feedback)
+        assert backend.target_vehicle_pose.position.z == depth
+    # A backend refresh and menu update must respect the same drag ownership.
+    server.setPose(marker.name, backend.target_vehicle_pose)
+    server.applyChanges()
+    refreshed = copy.deepcopy(server.get(marker.name))
+    refreshed.description = 'Updated menu marker'
+    server.insert(refreshed)
+    server.applyChanges()
+    assert all(not call.args[0].poses and not call.args[0].markers
+               for call in server.update_pub.publish.call_args_list)
+
+    release = InteractiveMarkerFeedback(marker_name=marker.name, event_type=InteractiveMarkerFeedback.MOUSE_UP)
+    release.pose.position.z = -3.
+    server.processFeedback(release)
+    poses = [pose for call in server.update_pub.publish.call_args_list for pose in call.args[0].poses]
+    assert not poses  # The deferred full marker carries the same final pose.
+    assert backend.target_vehicle_pose.position.z == -2.
+    restored = [m for call in server.update_pub.publish.call_args_list for m in call.args[0].markers]
+    assert [(m.description, m.pose.position.z) for m in restored] == [('Updated menu marker', -2.)]
+    backend.plan_execute_selected.assert_not_called()

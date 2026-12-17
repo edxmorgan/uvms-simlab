@@ -455,9 +455,6 @@ class UVMSBackendCore:
         if self._closed:
             return
         self._closed = True
-        calibration = getattr(self, "model_calibration", None)
-        if calibration is not None:
-            calibration.close()
         registry = getattr(self, "model_registry", None)
         if registry is not None:
             registry.close()
@@ -611,8 +608,6 @@ class UVMSBackendCore:
     def _create_backend_api_services(self) -> None:
         from simlab.model_registry import ModelRegistry
         self.model_registry = ModelRegistry(self)
-        from simlab.model_calibration import ModelCalibration
-        self.model_calibration = ModelCalibration(self)
         from simlab.srv import ControllerConfiguration
         self.node.create_service(
             ControllerConfiguration, '/backend/controller_configuration',
@@ -1234,9 +1229,6 @@ class UVMSBackendCore:
                 return self._api_response(response, *self.select_robot(request.robot_index))
             if robot is None:
                 return self._api_response(response, False, f"invalid robot_index={request.robot_index}")
-            if command.startswith('calibration_'):
-                return self._api_response(response, *self.model_calibration.command(
-                    robot, command.removeprefix('calibration_'), request.name or ('all' if command=='calibration_apply' else 'vehicle')))
             if command == 'get_state':
                 return self._api_response(response, True, json.dumps(self.robot_api_state(robot), allow_nan=False))
             if command == 'set_task_planner':

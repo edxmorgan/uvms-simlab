@@ -5,6 +5,7 @@ captures measured state, the goal marker, auxiliary-link poses and collision
 scene. The launch-owned planner prepares static assets; one control tick samples both
 vehicle and arm. Joint-space planning retains its existing path; task endpoints share one IK owner.
 """
+from collections import deque
 from dataclasses import replace
 from functools import lru_cache
 import copy
@@ -36,10 +37,74 @@ START_JOINT_TOLERANCE_RAD = .005
 PLANNING_BUDGET_SEC = 1.
 
 
+class PlanningVelocityWindow:
+    """Time-weighted vehicle feedback over the whole-body planning horizon."""
+
+    def __init__(self):
+        self._samples = deque()
+        self._generation = None
+
+    def add(self, stamp_ns, generation, velocity, pose):
+        samples = self._samples
+        if (generation != self._generation or (samples and (
+                stamp_ns < samples[-1][0] or stamp_ns - samples[-1][0] > 200_000_000))):
+            samples.clear()
+        self._generation = generation
+        velocity = np.asarray(velocity, dtype=float)
+        pose = np.asarray(pose, dtype=float)
+        if (velocity.shape != (6,) or pose.shape != (6,)
+                or not np.isfinite(velocity).all() or not np.isfinite(pose).all()):
+            samples.clear()
+            return
+        if samples and stamp_ns == samples[-1][0]:
+            return
+        samples.append((stamp_ns, velocity.copy(), pose.copy()))
+        cutoff = stamp_ns - round(PLANNING_BUDGET_SEC * 1e9)
+        while len(samples) > 1 and samples[1][0] <= cutoff:
+            samples.popleft()
+
+    def summary(self):
+        samples = self._samples
+        if len(samples) < 2:
+            return None
+        end = samples[-1][0]
+        cutoff = end - round(PLANNING_BUDGET_SEC * 1e9)
+        if samples[0][0] > cutoff:
+            return None
+        times = np.array([stamp - cutoff for stamp, _, _ in samples], dtype=float)
+        velocities = np.array([velocity for _, velocity, _ in samples])
+        poses = np.array([pose for _, _, pose in samples])
+        velocities[0] += (-times[0] / (times[1] - times[0])) * (velocities[1] - velocities[0])
+        times[0] = 0.
+        mean_velocity = np.diff(times) @ (velocities[:-1] + velocities[1:]) / (2. * times[-1])
+        # A signed average alone can hide motion that reverses direction.
+        rotations = Rotation.from_euler('xyz', poses[:, 3:])
+        position_drift = np.max(np.linalg.norm(poses[:, :3] - poses[-1, :3], axis=1))
+        attitude_drift = np.max((rotations[-1].inv() * rotations).magnitude())
+        return mean_velocity, (position_drift <= START_POSITION_TOLERANCE_M
+                               and attitude_drift <= START_ANGLE_TOLERANCE_RAD)
+
+
+def _with_settling_velocity(robot, state):
+    window = getattr(robot, '_planning_velocity_window', None)
+    summary = None if window is None else window.summary()
+    if summary is None:
+        return state
+    average, pose_steady = summary
+    return dict(state, settling_body_vel=average, settling_pose_steady=pose_steady)
+
+
 def measured_start_is_settled(state):
-    velocity, joints = np.asarray(state['body_vel']), np.asarray(state['dq'])
-    return (velocity.shape == (6,) and joints.shape == (4,)
-            and np.isfinite(np.r_[velocity, joints]).all()
+    instant = np.asarray(state['body_vel'])
+    velocity = np.asarray(state.get('settling_body_vel', instant))
+    joints = np.asarray(state['dq'])
+    if (instant.shape != (6,) or velocity.shape != (6,) or joints.shape != (4,)
+            or not np.isfinite(np.r_[instant, velocity, joints]).all()):
+        return False
+    # Keep the vehicle-plan braking limits as an immediate veto for motion
+    # that has just begun and has not propagated through the averaging window.
+    return (state.get('settling_pose_steady', True)
+            and np.linalg.norm(instant[:3]) <= .02 and np.linalg.norm(instant[3:]) <= .05
             and np.linalg.norm(velocity[:3]) <= START_POSITION_TOLERANCE_M/(2*PLANNING_BUDGET_SEC)
             and np.linalg.norm(velocity[3:]) <= START_ANGLE_TOLERANCE_RAD/(2*PLANNING_BUDGET_SEC)
             and np.max(np.abs(joints)) <= START_JOINT_TOLERANCE_RAD/(2*PLANNING_BUDGET_SEC))
@@ -268,7 +333,7 @@ def plan(backend, robot, *, tool_position_constraint=None):
     # Pausing freezes the plant state, including momentum. A rest boundary is
     # valid only when measured velocity is already small; otherwise the explicit
     # new request must release into feedback braking and settle before capture.
-    if gate.startup_paused and not gate.authorized and measured_start_is_settled(robot.get_state()):
+    if gate.startup_paused and not gate.authorized and measured_start_is_settled(_with_settling_velocity(robot, robot.get_state())):
         return _plan_from_settled_state(backend, robot, target,
                                         position_constraint=tool_position_constraint,
                                         target_revision=target_revision)
@@ -294,7 +359,7 @@ def plan(backend, robot, *, tool_position_constraint=None):
             return False
 
     return robot._wait_for_feedback_settle(submit,
-        lambda: gate.allows_output() and measured_start_is_settled(robot.get_state()),
+        lambda: gate.allows_output() and measured_start_is_settled(_with_settling_velocity(robot, robot.get_state())),
         lambda: (robot._whole_body_configuration is selected_configuration and not backend.scene_transition
                  and scene_revision(backend) == revision and ready(backend, robot)
                  and _target_is_current(backend, robot, target_revision)))
@@ -313,7 +378,8 @@ def _plan_from_settled_state(backend, robot, target, *, position_constraint=None
     if pose is None:
         raise ValueError('Measured world pose unavailable')
     xyz, quaternion = robot._pose_to_xyz_quat_wxyz(pose)
-    start = stationary_start(np.r_[xyz, quaternion], state)
+    settling_state = _with_settling_velocity(robot, state)
+    start = stationary_start(np.r_[xyz, quaternion], settling_state)
     if not _target_is_current(backend, robot, target_revision):
         raise ValueError('Task target changed before the planning start was captured')
     goal_xyz, goal_quaternion = robot._pose_to_xyz_quat_wxyz(target)
@@ -325,6 +391,7 @@ def _plan_from_settled_state(backend, robot, target, *, position_constraint=None
     trace.emit('input', frame=robot.world_frame, controller=getattr(robot, 'controller_name', None),
         state_stamp_ns=robot._state_stamp_ns, start=start.as_payload(),
         measured_body_velocity_frd=state.get('body_vel'), measured_arm_velocity_edcb=state.get('dq'),
+        settling_body_velocity_frd=settling_state.get('settling_body_vel'),
         measured_body_acceleration_frd=state.get('body_acc'), measured_arm_acceleration_edcb=state.get('ddq'),
         pose_layout='world XYZ + quaternion WXYZ; arm joints e/d/c/b radians; body FRD derivatives',
         marker_pose_world_xyz_quat_wxyz=np.r_[goal_xyz, goal_quaternion],
@@ -434,7 +501,7 @@ def _plan_from_settled_state(backend, robot, target, *, position_constraint=None
                 now = robot.get_state()
                 if (np.linalg.norm(p-xyz) > START_POSITION_TOLERANCE_M or angle > START_ANGLE_TOLERANCE_RAD
                         or np.max(np.abs(np.asarray(now['q'])-start.arm_position)) > START_JOINT_TOLERANCE_RAD
-                        or not measured_start_is_settled(now)
+                        or not measured_start_is_settled(_with_settling_velocity(robot, now))
                         or not np.allclose(now['grasper_q'], captured_grasper,
                                            atol=AUXILIARY_POSITION_TOLERANCE_M, rtol=0)):
                     raise ValueError('Measured whole-body start moved during planning')

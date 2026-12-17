@@ -135,20 +135,21 @@ class ClearWorld:
         return False
 
 
-def test_compiled_reverse_start_coordinates_turn_and_travel_and_preview_matches():
+def test_compiled_reverse_start_turns_in_place_and_preview_matches():
     from scipy.spatial.transform import Rotation
     generator = compiled_generator()
     sampler = generator.reference_sampler
     assert sampler.phases[0]['kind'] == 'pose'
     turn = sampler.sample(sampler.times[1]/2.)
-    assert 0.<turn.vehicle_pose[0]<1.
-    assert np.linalg.norm(turn.body_velocity[:3])>0.
+    np.testing.assert_allclose(turn.vehicle_pose[:3], [0., 0., -1.], atol=1e-12)
+    np.testing.assert_allclose(turn.body_velocity[:3], 0., atol=1e-12)
     assert np.linalg.norm(turn.body_velocity[3:]) > .01
-    translation_time = sampler.duration/2.
+    translation_time = (sampler.times[1] + sampler.times[2]) / 2.
     traveling = sampler.sample(translation_time)
     rotation = Rotation.from_quat(traveling.vehicle_pose[[4, 5, 6, 3]])
     world_velocity = rotation.apply(traveling.body_velocity[:3]*[1., -1., -1.])
-    assert world_velocity[0]>.01
+    assert world_velocity[0] > .01
+    assert traveling.body_velocity[0] > .01
     np.testing.assert_allclose(sampler.sample(sampler.duration).vehicle_pose[3:],[1.,0.,0.,0.],atol=1e-12)
     for offset, xyz in generator.preview_samples(sample_dt=.1):
         np.testing.assert_array_equal(xyz, sampler.sample(offset).vehicle_pose[:3])

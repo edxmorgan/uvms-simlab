@@ -38,6 +38,64 @@ from simlab.controller_profiles import ARM_DEFAULTS
 from simlab.utils.frames import PoseX
 from simlab.robot import Robot
 
+class TargetMarkerServer(InteractiveMarkerServer):
+    """Keep the local drag authoritative until the accepted pose is committed."""
+
+    def __init__(self, node, namespace):
+        self._pose_feedback_marker = None
+        self._drag_clients = {}
+        self._deferred_marker_updates = set()
+        super().__init__(node, namespace, feedback_sub_qos=QoSProfile(depth=10))
+
+    def processFeedback(self, feedback):
+        name = feedback.marker_name
+        if name not in ('uv_marker', 'arm_base_task_marker'):
+            return super().processFeedback(feedback)
+
+        if feedback.event_type == InteractiveMarkerFeedback.MOUSE_DOWN:
+            super().processFeedback(feedback)
+            marker = self.marker_contexts.get(name)
+            if marker is not None and marker.last_client_id == feedback.client_id:
+                self._drag_clients[name] = feedback.client_id
+            return
+
+        if (feedback.event_type == InteractiveMarkerFeedback.MOUSE_UP
+                and self._drag_clients.get(name) == feedback.client_id):
+            del self._drag_clients[name]
+            if name in self._deferred_marker_updates:
+                self._deferred_marker_updates.remove(name)
+                self._process_without_pose_echo(feedback)
+                marker = self.get(name)
+                if marker is not None:
+                    self.insert(marker)
+                    self.applyChanges()
+                return
+
+        if feedback.event_type == InteractiveMarkerFeedback.POSE_UPDATE:
+            return self._process_without_pose_echo(feedback)
+        return super().processFeedback(feedback)
+
+    def _process_without_pose_echo(self, feedback):
+        self._pose_feedback_marker = feedback.marker_name
+        try:
+            return super().processFeedback(feedback)
+        finally:
+            self._pose_feedback_marker = None
+
+    def publish(self, update):
+        for name in update.erases:
+            self._drag_clients.pop(name, None)
+            self._deferred_marker_updates.discard(name)
+        # Menu and state refreshes can coincide with a drag. Defer full marker
+        # updates as well as pose echoes so neither can overwrite the gesture.
+        self._deferred_marker_updates.update(
+            marker.name for marker in update.markers if marker.name in self._drag_clients)
+        update.markers = [marker for marker in update.markers if marker.name not in self._drag_clients]
+        update.poses = [pose for pose in update.poses
+                        if pose.name != self._pose_feedback_marker and pose.name not in self._drag_clients]
+        super().publish(update)
+
+
 class SceneMenu:
     def __init__(self, node, menu, server):
         self.node = node; self.menu = menu; self.server = server
@@ -129,7 +187,7 @@ class InteractiveControlsNode(Node):
         from simlab.environment_scene import attach_backend
         attach_backend(self.uvms_backend)
         # Create marker server, menu handler
-        self.server = InteractiveMarkerServer(self, "uvms_interactive_controls")
+        self.server = TargetMarkerServer(self, "uvms_interactive_controls")
         from simlab.obstacle_editor import ObstacleEditor
         self.obstacle_editor = ObstacleEditor(self, self.server, self.world_frame)
 
@@ -144,19 +202,6 @@ class InteractiveControlsNode(Node):
         waypoints_parent = self.menu_handler.insert("Waypoints", callback=self.noop_menu_callback)
         path_planner_root = self.menu_handler.insert("Path Planner", callback=self.noop_menu_callback)
         task_planner_root = self.menu_handler.insert("Task Planner", callback=self.noop_menu_callback)
-        calibration_root = self.menu_handler.insert("Model Calibration", callback=self.noop_menu_callback)
-        for subsystem in ('vehicle', 'arm', 'gripper'):
-            parent = self.menu_handler.insert(subsystem.title(), parent=calibration_root)
-            self.menu_handler.insert('Start task calibration', parent=parent,
-                callback=lambda _, name=subsystem: self.calibration_action('start', name))
-        self.menu_handler.insert('Cancel calibration', parent=calibration_root,
-            callback=lambda _: self.calibration_action('cancel'))
-        for label,action in (('Apply validated models','apply'),
-                             ('Use kinematic Kalman','kalman'),('Use calibrated EKF','ekf')):
-            self.menu_handler.insert(label,parent=calibration_root,
-                callback=lambda _,a=action:self.calibration_action(a,'all'))
-        self.menu_handler.insert('Progress and results…', parent=calibration_root,
-            callback=self.open_calibration_results)
         csv_playback_root = self.menu_handler.insert("Cmd Replay", callback=self.noop_menu_callback)
         self.dynamics_profile_root = self.menu_handler.insert("Dynamics Profile", callback=self.noop_menu_callback)
         recording_root = self.menu_handler.insert("Data Recording", callback=self.noop_menu_callback)
@@ -928,58 +973,40 @@ class InteractiveControlsNode(Node):
         self.get_logger().info(message)
 
     def vehicle_marker_processFeedback(self, feedback: InteractiveMarkerFeedback):
-        if feedback.event_type != InteractiveMarkerFeedback.POSE_UPDATE:
+        if feedback.event_type not in (InteractiveMarkerFeedback.POSE_UPDATE, InteractiveMarkerFeedback.MOUSE_UP):
             return
-        ok, message = self.uvms_backend.set_vehicle_target(self.uvms_backend.robot_selected, feedback.pose, notify_view=False)
-        if not ok:
-            self.get_logger().warn(message)
-            self.server.setPose(feedback.marker_name, self.uvms_backend.target_vehicle_pose)
-            return
-
-        self.server.setPose(feedback.marker_name, self.uvms_backend.target_vehicle_pose)
-        self.get_logger().debug(message)
+        backend = self.uvms_backend
+        if feedback.pose != backend.target_vehicle_pose:
+            ok, message = backend.set_vehicle_target(backend.robot_selected, feedback.pose, notify_view=False)
+            if not ok:
+                self.get_logger().warn(message)
+        self.server.setPose(feedback.marker_name, backend.target_vehicle_pose)
 
     def arm_base_task_marker_processFeedback(self, feedback: InteractiveMarkerFeedback):
-        # Keep-alives, clicks and menu events are not new arm motion requests.
-        if feedback.event_type != InteractiveMarkerFeedback.POSE_UPDATE:
+        if feedback.event_type not in (InteractiveMarkerFeedback.POSE_UPDATE, InteractiveMarkerFeedback.MOUSE_UP):
             return
-        ok, message = self.uvms_backend.set_task_target_arm_base(self.uvms_backend.robot_selected, feedback.pose, notify_view=False)
-        if ok:
-            self.get_logger().debug(message)
+        backend = self.uvms_backend
+        if feedback.pose == backend.target_arm_base_endeffector_pose:
+            if feedback.event_type == InteractiveMarkerFeedback.MOUSE_UP:
+                self.server.setPose(feedback.marker_name, backend.target_arm_base_endeffector_pose)
             return
 
-        self.get_logger().warn(message, throttle_duration_sec=2.)
-        self.server.setPose(self.arm_base_task_marker.name, self.uvms_backend.target_arm_base_endeffector_pose)
+        ok, message = backend.set_task_target_arm_base(backend.robot_selected, feedback.pose, notify_view=False)
+        if not ok:
+            self.get_logger().warn(message, throttle_duration_sec=2.)
+        if not ok or feedback.event_type == InteractiveMarkerFeedback.MOUSE_UP:
+            self.server.setPose(feedback.marker_name, backend.target_arm_base_endeffector_pose)
 
     def world_task_marker_processFeedback(self, feedback: InteractiveMarkerFeedback):
-        if (feedback.event_type != InteractiveMarkerFeedback.POSE_UPDATE
-                or getattr(self.uvms_backend, "scene_transition", False)):
+        backend = self.uvms_backend
+        if (feedback.event_type not in (InteractiveMarkerFeedback.POSE_UPDATE, InteractiveMarkerFeedback.MOUSE_UP)
+                or feedback.header.frame_id != backend.world_frame):
             return
-        if feedback.header.frame_id != self.uvms_backend.world_frame:
-            return
-        ok, message = self.uvms_backend.set_task_target_world(
-            self.uvms_backend.robot_selected, feedback.pose, notify_view=False)
-        if not ok:
-            self.get_logger().warn(message)
-            self.server.setPose(feedback.marker_name, self.uvms_backend.target_world_endeffector_pose)
-            return
-        self.server.setPose(feedback.marker_name, self.uvms_backend.target_world_endeffector_pose)
-
-    def calibration_action(self, action, subsystem='vehicle'):
-        try:
-            ok, message = self.uvms_backend.model_calibration.command(
-                self.uvms_backend.robot_selected, action, subsystem)
-        except Exception as error:
-            ok, message = False, str(error)
-        (self.get_logger().info if ok else self.get_logger().warning)(message)
-
-    def open_calibration_results(self, feedback):
-        process = getattr(self, '_calibration_process', None)
-        if process is not None and process.poll() is None:
-            return
-        self._calibration_process = subprocess.Popen([
-            sys.executable, '-m', 'simlab.calibration_panel', '--robot-index',
-            str(self.uvms_backend.robot_selected.k_robot)])
+        if not getattr(backend, "scene_transition", False) and feedback.pose != backend.target_world_endeffector_pose:
+            ok, message = backend.set_task_target_world(backend.robot_selected, feedback.pose, notify_view=False)
+            if not ok:
+                self.get_logger().warn(message)
+        self.server.setPose(feedback.marker_name, backend.target_world_endeffector_pose)
 
     def open_controller_tuning(self, feedback):
         panel = getattr(self, '_controller_tuning_process', None)
@@ -1001,9 +1028,6 @@ class InteractiveControlsNode(Node):
             return
         self._destroyed = True
         try:
-            calibration = getattr(self, '_calibration_process', None)
-            if calibration is not None and calibration.poll() is None:
-                calibration.terminate()
             panel = getattr(self, '_controller_tuning_process', None)
             if panel is not None and panel.poll() is None:
                 panel.terminate()

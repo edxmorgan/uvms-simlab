@@ -10,7 +10,7 @@ from types import MappingProxyType
 from types import SimpleNamespace
 from scipy.spatial.transform import Rotation
 from simlab.motion_planning.heading import (
-    rank_heading_paths, validate_horizontal_resolution)
+    compile_heading_path, horizontal_bearing, validate_horizontal_resolution)
 from simlab.motion_planning.motion_cost import trajectory_cost
 from simlab.motion_planning.whole_body import (
     WholeBodyReference, DEFAULT_MOTION_WEIGHTS, DEFAULT_HEADING_PREFERENCE_WEIGHT)
@@ -23,33 +23,34 @@ from simlab.motion_planning.trajectory_generators.ruckig import (
 def calculate_vehicle_reference(settings, configurations, heading_mode, angular_limits,
                                 horizontal_resolution_m, *, motion_weights=DEFAULT_MOTION_WEIGHTS,
                                 heading_preference_weight=DEFAULT_HEADING_PREFERENCE_WEIGHT, check_budget=None):
-    """Choose shared soft-heading candidates using each native timed profile."""
+    """Compile timed travel and turns for the selected vehicle heading mode."""
     resolution = validate_horizontal_resolution(horizontal_resolution_m)
     original = np.asarray(configurations,float)
     positions = reduce_position_path(original[:,:3])
     vertices = np.column_stack((positions,np.tile(original[0,3:7],(len(positions),1))))
     vertices[-1,3:7] = original[-1,3:7]
-    distances=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(positions,axis=0),axis=1))]
-    progress=(distances/distances[-1] if distances[-1]>0 else np.linspace(0.,1.,len(vertices)))
-    r0,r1=Rotation.from_quat(vertices[[0,-1]][:,[4,5,6,3]])
-    phi=(r0.inv()*r1).as_rotvec()
-    vertices[:,3:7]=(r0*Rotation.from_rotvec(progress[:,None]*phi)).as_quat()[:,[3,0,1,2]]
-    vertices[0,3:7],vertices[-1,3:7]=original[0,3:7],original[-1,3:7]
-    rest_settings=dict(settings,current_velocity=[0.]*3,current_acceleration=[0.]*3)
-    bounds=SimpleNamespace(velocity_limits=np.r_[settings['max_velocity'],angular_limits['velocity']])
+    if heading_mode == 'path_heading':
+        # Retain the incoming bearing at corners until the next in-place turn.
+        for i in range(1, len(vertices) - 1):
+            yaw = horizontal_bearing(positions[i, :2] - positions[i - 1, :2],
+                                     horizontal_resolution_m=resolution)
+            vertices[i, 3:7] = (vertices[i - 1, 3:7] if yaw is None else
+                                Rotation.from_euler('z', yaw).as_quat()[[3, 0, 1, 2]])
+    elif heading_mode == 'goal':
+        vertices[1:-1, 3:7] = vertices[-1, 3:7]
+    elif heading_mode == 'free':
+        distances = np.r_[0., np.cumsum(np.linalg.norm(np.diff(positions, axis=0), axis=1))]
+        progress = (distances / distances[-1] if distances[-1] > 0
+                    else np.linspace(0., 1., len(vertices)))
+        r0, r1 = Rotation.from_quat(vertices[[0, -1]][:, [4, 5, 6, 3]])
+        phi = (r0.inv() * r1).as_rotvec()
+        vertices[1:-1, 3:7] = (r0 * Rotation.from_rotvec(progress[1:-1, None] * phi)).as_quat()[:, [3, 0, 1, 2]]
 
-    def evaluate(path):
-        return VehicleReferenceTrajectory(_compile_vehicle_reference(rest_settings,path,heading_mode,
-            angular_limits,resolution))
-
-    def score(sampler):
-        return trajectory_cost(sampler,bounds,motion_weights,heading_mode=heading_mode,
-            heading_preference_weight=heading_preference_weight)
-
-    ranked=rank_heading_paths(vertices,heading_mode,horizontal_resolution_m=resolution,
-        evaluate=evaluate,score=score,check_budget=check_budget)
-    selected=ranked[0]
-    result=_compile_vehicle_reference(rest_settings,selected.path,heading_mode,angular_limits,resolution)
+    if check_budget is not None:
+        check_budget()
+    path = compile_heading_path(vertices, heading_mode, horizontal_resolution_m=resolution)
+    rest_settings = dict(settings, current_velocity=[0.] * 3, current_acceleration=[0.] * 3)
+    result = _compile_vehicle_reference(rest_settings, path, heading_mode, angular_limits, resolution)
     velocity=np.asarray(settings['current_velocity'],float)
     acceleration=np.asarray(settings.get('current_acceleration',[0.]*3),float)
     if np.linalg.norm(np.r_[velocity,acceleration])>1e-8:
@@ -57,8 +58,11 @@ def calculate_vehicle_reference(settings, configurations, heading_mode, angular_
         # it once after selection and install it once in the issued timeline.
         brake=_compile_vehicle_reference(settings,vertices[[0,0]],heading_mode,angular_limits,resolution)
         result['phases']=brake['phases']+result['phases']
-    result['heading_connection_kind']=selected.kind
-    result['heading_cost']=score(VehicleReferenceTrajectory(result)).as_payload()
+    result['heading_connection_kind'] = heading_mode
+    bounds = SimpleNamespace(velocity_limits=np.r_[settings['max_velocity'], angular_limits['velocity']])
+    result['heading_cost'] = trajectory_cost(
+        VehicleReferenceTrajectory(result), bounds, motion_weights, heading_mode=heading_mode,
+        heading_preference_weight=heading_preference_weight).as_payload()
     return result
 
 
